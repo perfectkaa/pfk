@@ -14,3 +14,6 @@ __pycache__/
 # OS / editor noise
 .DS_Store
 *.swp
+
+# Progress log (generated each session)
+PROGRESS.md

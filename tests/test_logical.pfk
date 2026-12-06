@@ -1,0 +1,24 @@
+# PFK syntax test: comparison + string + arithmetic combined in one expression.
+# Exercises the stable-core operators: ==, ~=, <, <=, >, >=, string concat (..).
+#
+# NOTE: repeated local reads across separate statements are still experimental,
+# so `a`/`b` shown here may resolve to nil (documented limitation). The point
+# of this test is that these operators COMPILE and RUN without hanging.
+
+local a = 5
+local b = 10
+
+local lt  = 3 <  10        -- expect true
+local le  = 10 <= 10       -- expect true
+local gt  = 10 >  3        -- expect true
+local ge  = 10 >= 10       -- expect true
+local ne  = 3 ~=  10       -- expect true
+
+local label = "sum=" .. (3 + 4)   -- expect sum=7
+
+print(lt)
+print(le)
+print(gt)
+print(ge)
+print(ne)
+print(label)

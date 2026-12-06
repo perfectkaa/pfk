@@ -31,7 +31,7 @@ clean:
 test: all
 	@echo "=== PFK Test Suite (file-based, no terminal input needed) ==="
 	@for t in tests/test.pfk tests/test_powmod.pfk tests/test_if.pfk \
-		tests/test_math.pfk tests/test_string.pfk; do \
+		tests/test_math.pfk tests/test_string.pfk tests/test_logical.pfk; do \
 		echo "--- $$t"; \
 		./$(BIN) $$t </dev/null || { echo "FAILED: $$t"; exit 1; }; \
 	done
