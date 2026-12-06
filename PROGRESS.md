@@ -801,3 +801,4 @@ echo "--- file count staged ---"
 git status --short | wc -l → exit 0
 - [11:30:07] [Orchestrator] $ file lua 2>/dev/null | head -1; echo "size: $(stat -c %s lua 2>/dev/null)" → exit 0
 - [11:30:09] [Orchestrator] **write_file** wrote .gitignore (162b)
+- [11:30:22] [Orchestrator] $ git branch -M main 2>&1; git push -u origin main 2>&1 | tail -15; echo "PUSH_EXIT=${PIPESTATUS[0]}" → exit 2
