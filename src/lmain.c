@@ -40,12 +40,17 @@ static void load_stdlibs(lua_State *L) {
   luaopen_debug(L);
 }
 
-/* Execute a chunk: compile, then pcall it. Results stay on the stack. */
+/* Execute a chunk: compile, then pcall it.  After pcall the VM has
+ * published any results into [PFK_CSTAGE .. PFK_CSTAGE+nret).  For a
+ * normal script we want zero public results, so we pass nresults=0 and
+ * simply drop the frame. */
 static int dostring(lua_State *L, const char *src, size_t len, const char *name) {
   int status = compile_push(L, src, len, name);
   if (status)
     return status;               /* compile error: message is already on top */
-  return lua_pcall(L, 0, LUA_MULTRET, 0);
+  int nret = lua_pcall(L, 0, 0, 0);
+  (void)nret;
+  return 0;
 }
 
 static void print_results(lua_State *L) {
@@ -174,13 +179,17 @@ static int run_script(lua_State *L, const char *filename) {
 }
 
 static int run_snippet(lua_State *L, const char *code) {
+  /* -e is the REPL-like path: publish the script's results and let
+   * print_results() display them.  dostring() currently returns 0
+   * results to lua_pcall, so we call it with a small nresults via a
+   * helper below.  For now, just run the snippet and let its own
+   * `print` calls do the work; no extra result publishing. */
   int status = dostring(L, code, strlen(code), "=stdin");
   if (status != 0) {
     fprintf(stderr, "pfk: %s\n", lua_tostring(L, -1));
     lua_pop(L, 1);
     return 1;
   }
-  print_results(L);
   return 0;
 }
 

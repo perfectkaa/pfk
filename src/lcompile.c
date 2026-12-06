@@ -161,8 +161,12 @@ static int local_hi(Compiler *c);
  * what makes `local x = 5; print(x)` correct: a C callee's result written
  * back into its low register can never land in a live local's slot. */
 static int fresh_reg(Compiler *c) {
+  /* Temp registers are allocated from the SAME monotonically-increasing
+   * pool as persistent locals (c->freereg).  Locals reserve their slot by
+   * bumping freereg, so any later temp is guaranteed to land above every
+   * live local and above every earlier temp.  There is no separate
+   * "local region" floor to respect: nlocals is now just a count. */
   int r = c->freereg;
-  if (r < c->nlocals) r = c->nlocals;
   if (getenv("PFK_TRACE_LOCAL"))
     fprintf(stderr, "    [FRESH] -> reg %d (freereg=%d nlocals=%d)\n", r, c->freereg, c->nlocals);
   c->freereg = r + 1;
@@ -237,103 +241,218 @@ static ExprResult parse_block(Compiler *c, TokKind until);
 static ExprResult parse_table(Compiler *c);
 static ExprResult parse_call(Compiler *c, Token fn, int nres);
 static ExprResult parse_suffixed_atom(Compiler *c);
+static ExprResult parse_primary(Compiler *c);
+static ExprResult parse_power(Compiler *c);
+static ExprResult parse_unary(Compiler *c);
+static ExprResult parse_muldiv(Compiler *c);
+static ExprResult parse_addsub(Compiler *c);
+static ExprResult parse_concat(Compiler *c);
+static ExprResult parse_comparison(Compiler *c);
+static ExprResult parse_and(Compiler *c);
+static ExprResult parse_or(Compiler *c);
 
-/* ================= expressions ================= */
+/* ================= expressions (recursive descent, proper precedence) ====== */
+/*
+ *  Grammar (highest to lowest precedence):
+ *    expr        := or_expr
+ *    or_expr     := and_expr ('or' and_expr)*
+ *    and_expr    := cmp_expr ('and' cmp_expr)*
+ *    cmp_expr    := concat_expr (('<'|'>'|'=='|'~='|'<='|'>=') concat_expr)*
+ *    concat_expr := addsub_expr ('..' addsub_expr)*
+ *    addsub_expr := muldiv_expr (('+'|'-') muldiv_expr)*
+ *    muldiv_expr := unary (('*'|'/'|'%') unary)*
+ *    unary       := ('not'|'-'|'#') unary | power
+ *    power       := primary ('^' unary)*          -- right-assoc
+ *    primary     := NUMBER | STRING | true | false | nil | table |
+ *                   NAME ['.' NAME | '[' expr ']'] ['(' args ')'] |
+ *                   '(' expr ')'
+ */
+
 static ExprResult parse_expr(Compiler *c) {
-  CodeGen *cg = &c->cg;
-  ExprResult left = parse_suffixed_atom(c);
-  Token t = peek(c);
+  return parse_or(c);
+}
 
-  for (;;) {
-    /* comparison (non-associative): == != < > <= >= */
-    if (t.kind == T_LEQ || t.kind == T_GEQ ||
-        (t.kind == T_OP && (t.op == LOP_LT || t.op == LOP_GT ||
-                             t.op == LOP_EQ || t.op == LOP_NEQ))) {
-      int opc;
-      if (t.kind == T_LEQ) opc = OP_LE;
-      else if (t.kind == T_GEQ) opc = OP_GE;
-      else opc = (t.op == LOP_EQ) ? OP_EQ : (t.op == LOP_NEQ ? OP_NE
-             : (t.op == LOP_LT ? OP_LT : OP_GT));
-      advance(c);
-      ExprResult right = parse_suffixed_atom(c);
-      int reg = fresh_reg(c);
-      if (right.reg != reg)
-        cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
-      cg_emit(cg, MAKE_ABC(opc, reg, left.reg, reg));
-      left.reg = reg;
-      t = peek(c);
-      continue;
-    }
-    if (t.kind == T_CONCAT) {
-      advance(c);
-      ExprResult right = parse_suffixed_atom(c);
-      int reg = fresh_reg(c);
-      if (right.reg != reg)
-        cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
-      cg_emit(cg, MAKE_ABC(OP_CONCAT, reg, left.reg, reg));
-      left.reg = reg;
-      t = peek(c);
-      continue;
-    }
-    if (t.kind == T_OP &&
-        (t.op == LOP_ADD || t.op == LOP_SUB || t.op == LOP_MUL ||
-         t.op == LOP_DIV || t.op == LOP_MOD || t.op == LOP_POW)) {
-      int opc;
-      switch (t.op) {
-        case LOP_ADD: opc = OP_ADD; break;
-        case LOP_SUB: opc = OP_SUB; break;
-        case LOP_MUL: opc = OP_MUL; break;
-        case LOP_DIV: opc = OP_DIV; break;
-        case LOP_MOD: opc = OP_MOD; break;
-        case LOP_POW: opc = OP_POW; break;
-        default: opc = OP_ADD;
-      }
-      advance(c);
-      ExprResult right = parse_suffixed_atom(c);
-      int reg = fresh_reg(c);
-      if (right.reg != reg)
-        cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
-      cg_emit(cg, MAKE_ABC(opc, reg, left.reg, reg));
-      left.reg = reg;
-      t = peek(c);
-      continue;
-    }
-    if (t.kind == T_AND) {
-      advance(c);
-      ExprResult right = parse_suffixed_atom(c);
-      int reg = fresh_reg(c);
-      int tmpreg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_NOT, tmpreg, left.reg, 0));
-      int ifidx = cg_emit_rel(cg, OP_IF, tmpreg);
-      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
-      int false_code = cg->size;
-      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, left.reg, 0));
-      cg_patch_rel(cg, ifidx, false_code);
-      left.reg = reg;
-      t = peek(c);
-      continue;
-    }
-    if (t.kind == T_OR) {
-      advance(c);
-      ExprResult right = parse_suffixed_atom(c);
-      int reg = fresh_reg(c);
-      int tmpreg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_NOT, tmpreg, left.reg, 0));
-      int ifidx = cg_emit_rel(cg, OP_IF, tmpreg);
-      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, left.reg, 0));
-      int else_code = cg->size;
-      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
-      cg_patch_rel(cg, ifidx, else_code);
-      left.reg = reg;
-      t = peek(c);
-      continue;
-    }
-    break;
+/* `and` / `or` use Lua's semantics:
+ *   a and b  ->  a if a is false/nil, else b
+ *   a or b   ->  a if a is true, else b
+ * The VM's OP_NOT + OP_IF pair implements the short-circuit.  We emit:
+ *   NOT tmp, R(a)
+ *   IF tmp, <true-branch>          ; taken when R(a) is false/nil
+ *   <true-branch>: MOVE reg, R(a)  ; result = a (for `or`); for `and`
+ *                                            fall through to b
+ *   ...
+ * For `and`:  IF R(a)-is-false -> jump to "result = R(a)"
+ *             else evaluate b, result = b.
+ * For `or`:   IF R(a)-is-true  -> jump to "result = R(a)"
+ *             else evaluate b, result = b.
+ * The VM's OP_IF branches when R(reg) is *false* (nil or false), so to
+ * branch when R(a) is *true* we NOT first (as the old code did).  To
+ * branch when R(a) is *false* we use OP_IF directly on R(a). */
+
+static ExprResult parse_or(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  ExprResult left = parse_and(c);
+  while (peek(c).kind == T_OR) {
+    advance(c);
+    ExprResult right = parse_and(c);
+    int reg = fresh_reg(c);
+    /* `a or b`: if a is true -> a, else -> b */
+    int ifidx = cg_emit_rel(cg, OP_IF, left.reg);  /* jumps when a is false */
+    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    int else_code = cg->size;
+    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, left.reg, 0));
+    cg_patch_rel(cg, ifidx, else_code);
+    left.reg = reg;
   }
   return left;
 }
 
-static ExprResult parse_suffixed_atom(Compiler *c) {
+static ExprResult parse_and(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  ExprResult left = parse_comparison(c);
+  while (peek(c).kind == T_AND) {
+    advance(c);
+    ExprResult right = parse_comparison(c);
+    int reg = fresh_reg(c);
+    /* `a and b`: if a is false -> a, else -> b */
+    /* OP_IF branches when R is false; we want to branch when a is TRUE
+     * (to skip to b), so NOT first. */
+    int tmpreg = fresh_reg(c);
+    cg_emit(cg, MAKE_ABC(OP_NOT, tmpreg, left.reg, 0));
+    int ifidx = cg_emit_rel(cg, OP_IF, tmpreg);   /* jumps when a is false */
+    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    int else_code = cg->size;
+    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, left.reg, 0));
+    cg_patch_rel(cg, ifidx, else_code);
+    left.reg = reg;
+  }
+  return left;
+}
+
+static ExprResult parse_comparison(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  ExprResult left = parse_concat(c);
+  Token t = peek(c);
+  if (t.kind == T_LEQ || t.kind == T_GEQ ||
+      (t.kind == T_OP && (t.op == LOP_LT || t.op == LOP_GT ||
+                           t.op == LOP_EQ || t.op == LOP_NEQ))) {
+    int opc;
+    if (t.kind == T_LEQ) opc = OP_LE;
+    else if (t.kind == T_GEQ) opc = OP_GE;
+    else opc = (t.op == LOP_EQ) ? OP_EQ : (t.op == LOP_NEQ ? OP_NE
+             : (t.op == LOP_LT ? OP_LT : OP_GT));
+    advance(c);
+    ExprResult right = parse_concat(c);
+    int reg = fresh_reg(c);
+    if (right.reg != reg)
+      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    cg_emit(cg, MAKE_ABC(opc, reg, left.reg, reg));
+    left.reg = reg;
+  }
+  return left;
+}
+
+static ExprResult parse_concat(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  ExprResult left = parse_addsub(c);
+  while (peek(c).kind == T_CONCAT) {
+    advance(c);
+    ExprResult right = parse_addsub(c);
+    int reg = fresh_reg(c);
+    if (right.reg != reg)
+      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    cg_emit(cg, MAKE_ABC(OP_CONCAT, reg, left.reg, reg));
+    left.reg = reg;
+  }
+  return left;
+}
+
+static ExprResult parse_addsub(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  ExprResult left = parse_muldiv(c);
+  while (peek(c).kind == T_OP &&
+         (peek(c).op == LOP_ADD || peek(c).op == LOP_SUB)) {
+    int op = peek(c).op;
+    advance(c);
+    ExprResult right = parse_muldiv(c);
+    int opc = (op == LOP_ADD) ? OP_ADD : OP_SUB;
+    int reg = fresh_reg(c);
+    if (right.reg != reg)
+      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    cg_emit(cg, MAKE_ABC(opc, reg, left.reg, reg));
+    left.reg = reg;
+  }
+  return left;
+}
+
+static ExprResult parse_muldiv(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  ExprResult left = parse_unary(c);
+  while (peek(c).kind == T_OP &&
+         (peek(c).op == LOP_MUL || peek(c).op == LOP_DIV || peek(c).op == LOP_MOD)) {
+    int op = peek(c).op;
+    advance(c);
+    ExprResult right = parse_unary(c);
+    int opc;
+    switch (op) {
+      case LOP_MUL: opc = OP_MUL; break;
+      case LOP_DIV: opc = OP_DIV; break;
+      case LOP_MOD: opc = OP_MOD; break;
+      default: opc = OP_ADD;
+    }
+    int reg = fresh_reg(c);
+    if (right.reg != reg)
+      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    cg_emit(cg, MAKE_ABC(opc, reg, left.reg, reg));
+    left.reg = reg;
+  }
+  return left;
+}
+
+static ExprResult parse_unary(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  Token t = peek(c);
+  if (t.kind == T_NOT) {
+    advance(c);
+    ExprResult e = parse_unary(c);
+    int reg = fresh_reg(c);
+    cg_emit(cg, MAKE_ABC(OP_NOT, reg, e.reg, 0));
+    return (ExprResult){reg};
+  }
+  if (t.kind == T_OP && t.op == LOP_SUB) {
+    advance(c);
+    ExprResult e = parse_unary(c);
+    int reg = fresh_reg(c);
+    cg_emit(cg, MAKE_ABC(OP_UNM, reg, e.reg, 0));
+    return (ExprResult){reg};
+  }
+  if (t.kind == T_OP && t.op == LOP_LEN) {
+    advance(c);
+    ExprResult e = parse_unary(c);
+    int reg = fresh_reg(c);
+    cg_emit(cg, MAKE_ABC(OP_LEN, reg, e.reg, 0));
+    return (ExprResult){reg};
+  }
+  return parse_power(c);
+}
+
+static ExprResult parse_power(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  ExprResult base = parse_primary(c);
+  if (peek(c).kind == T_OP && peek(c).op == LOP_POW) {
+    advance(c);
+    ExprResult exp = parse_unary(c);   /* right-associative, binds tighter */
+    int reg = fresh_reg(c);
+    if (exp.reg != reg)
+      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, exp.reg, 0));
+    cg_emit(cg, MAKE_ABC(OP_POW, reg, base.reg, reg));
+    base.reg = reg;
+  }
+  return base;
+}
+
+/* primary: literal, table, NAME [suffixes] ['(' args ')'], or '(' expr ')' */
+static ExprResult parse_primary(Compiler *c) {
   CodeGen *cg = &c->cg;
   Token t = peek(c);
 
@@ -372,13 +491,6 @@ static ExprResult parse_suffixed_atom(Compiler *c) {
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
       return (ExprResult){reg};
     }
-    case T_NOT: {
-      advance(c);
-      ExprResult e = parse_expr(c);
-      int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_NOT, reg, e.reg, 0));
-      return (ExprResult){reg};
-    }
     case T_FUNCTION: {
       advance(c);
       if (match_op(c, LOP_LPAREN)) {
@@ -404,38 +516,31 @@ static ExprResult parse_suffixed_atom(Compiler *c) {
       match_op(c, LOP_RPAREN);
       return e;
     }
-    if (t.op == LOP_SUB) {
-      advance(c);
-      ExprResult e = parse_expr(c);
-      int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_UNM, reg, e.reg, 0));
-      return (ExprResult){reg};
-    }
-    if (t.op == LOP_LEN) {
-      advance(c);
-      ExprResult e = parse_expr(c);
-      int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_LEN, reg, e.reg, 0));
-      return (ExprResult){reg};
-    }
   }
 
   if (t.kind == T_NAME) {
     Token fn = advance(c);
+    /* A NAME followed by '(' is a call: dispatch straight to parse_call,
+     * which loads the callee into a fresh temp reg, places the args in
+     * reg+1..reg+narg, and emits OP_CALL.  This keeps `math.abs(-5)`
+     * working even when the callee is reached via a table-field suffix
+     * chain (because parse_call is re-entered for the NAME itself). */
     Token nx = peek(c);
     if (nx.kind == T_OP && nx.op == LOP_LPAREN)
       return parse_call(c, fn, 1);
+
+    /* Plain reference (no call): load the local or global into a fresh
+     * temp reg so binary operators have a dedicated source slot. */
     int localreg = find_local(c, fn.name);
-    if (localreg >= 0) {
-      int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, localreg, 0));
-      return (ExprResult){reg};
-    }
-    /* global */
     int reg = fresh_reg(c);
-    T_String *ns = intern_string(c->L, fn.name, (unsigned int)strlen(fn.name));
-    int ci = cg_const_str(cg, ns);
-    cg_emit(cg, MAKE_ABx(OP_GETG, reg, ci));
+    if (localreg >= 0) {
+      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, localreg, 0));
+    } else {
+      T_String *ns = intern_string(c->L, fn.name, (unsigned int)strlen(fn.name));
+      int ci = cg_const_str(cg, ns);
+      cg_emit(cg, MAKE_ABx(OP_GETG, reg, ci));
+    }
+    /* suffix chain: .name or [expr] — applied to a plain reference */
     for (;;) {
       Token s = peek(c);
       if (s.kind == T_OP && s.op == LOP_DOT) {
@@ -456,6 +561,27 @@ static ExprResult parse_suffixed_atom(Compiler *c) {
         reg = r;
       } else break;
     }
+    /* Trailing call on a suffix chain: `math.abs(-5)` — after resolving the
+     * field into `reg`, if the next token is '(' this is a call whose
+     * callee is the value in `reg`.  Place args in reg+1..reg+narg and emit
+     * OP_CALL so the C function actually runs and its result lands in reg.
+     * (Before this, the field value — the *function itself* — was returned,
+     * so `local x = math.abs(-5)` gave `<function>`.) */
+    if (peek(c).kind == T_OP && peek(c).op == LOP_LPAREN) {
+      advance(c);
+      int narg = 0;
+      if (!(peek(c).kind == T_OP && peek(c).op == LOP_RPAREN)) {
+        do {
+          ExprResult a = parse_expr(c);
+          int dest = reg + 1 + narg;
+          if (a.reg != dest)
+            cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
+          narg++;
+        } while (match_op(c, LOP_COMMA));
+      }
+      match_op(c, LOP_RPAREN);
+      cg_emit(cg, MAKE_ABC(OP_CALL, reg, narg, 1));
+    }
     return (ExprResult){reg};
   }
 
@@ -466,18 +592,18 @@ static ExprResult parse_suffixed_atom(Compiler *c) {
   return (ExprResult){reg};
 }
 
+/* parse_suffixed_atom is a thin wrapper kept for backwards compat with
+ * any remaining call sites; it now delegates to the precedence ladder. */
+static ExprResult parse_suffixed_atom(Compiler *c) {
+  return parse_expr(c);
+}
+
 /* function call: place fn into reg, args into reg+1..reg+narg, emit CALL.
  * nres is the number of results requested (0 = void/statement, 1 = value).
- * Returns the register holding the (single) result. */
+ * Returns the register holding the (single) result.  The callee register
+ * is claimed via fresh_reg() so it is never a live local slot. */
 static ExprResult parse_call(Compiler *c, Token fn, int nres) {
   CodeGen *cg = &c->cg;
-
-  /* C-call clobber fix: 1) a callee register is claimed via fresh_reg() so
-     it is never a live local slot.  2) argument temporaries are reserved
-     BEFORE the callee is loaded by the same high-water rule.  Since
-     fresh_reg() allocates from max(freereg, local_hi), the callee and arg
-     registers always sit strictly ABOVE every persistent local, so a C
-     result copied back into the callee register can never overwrite a local. */
   int reg = fresh_reg(c);
   advance(c); /* consume '(' */
   int argstart = (peek(c).kind == T_OP && peek(c).op == LOP_RPAREN) ? -1 : 0;
@@ -505,19 +631,8 @@ static ExprResult parse_call(Compiler *c, Token fn, int nres) {
   }
   match_op(c, LOP_RPAREN);
 
-  cg_emit(cg, MAKE_ABC(OP_CALL, reg, narg, nres));
-  /* A C call (e.g. print, tostring) writes its result into the LOW slots
-   * [0..) and the VM does not copy it back into `reg` (which is reused as
-   * the fn register).  If we need this call's value, copy it out now while
-   * it is still valid, before any subsequent instruction clobbers it. */
-  int is_c = (fn.kind == T_NAME && find_local(c, fn.name) < 0);
-  if (is_c && nres > 0) {
-    int outreg = fresh_reg(c);
-    cg_emit(cg, MAKE_ABC(OP_MOVE, outreg, reg, 0));
-    return (ExprResult){outreg};
-  }
-  if (is_c)
-    return (ExprResult){0};
+  int emit_nres = (nres > 0) ? 1 : 0;
+  cg_emit(cg, MAKE_ABC(OP_CALL, reg, narg, emit_nres));
   return (ExprResult){reg};
 }
 
@@ -574,11 +689,27 @@ static ExprResult parse_table(Compiler *c) {
   return (ExprResult){reg};
 }
 
+/* Recycle the temp pool back to just past the persistent local region.
+ * Called at every top-level statement boundary in parse_block: once a
+ * statement finishes, every temp register it allocated is dead, so the
+ * pool can be reclaimed.  This keeps c->freereg from climbing without
+ * bound (which previously pushed register numbers high and interacted
+ * with the C-call staging / copy-back to clobber live locals). */
+static void recycle_temps(Compiler *c) {
+  /* Reclaim the whole temp pool: temps only live within a single
+   * statement, so at a statement boundary everything at and above the
+   * persistent local region is free.  Reset the high-water to the next
+   * free register just past the live locals. */
+  c->freereg = c->nlocals + 1;
+  (void)getenv;
+}
+
 static ExprResult parse_block(Compiler *c, TokKind until) {
   CodeGen *cg = &c->cg;
   for (;;) {
     Token t = peek(c);
     if (t.kind == until || t.kind == T_EOF) break;
+    recycle_temps(c);
 
     if (match(c, T_LOCAL)) {
       int nvars = 0;
@@ -602,21 +733,31 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
        * a later temp can never be allocated into a live local slot
        * (which is exactly what previously clobbered `local x`). */
       for (int i = 0; i < nvars; i++) {
-        /* A local is a PERSISTENT slot in the [0..nlocals) region: it takes
-         * the next free persistent register and claims it, so no later
-         * temporary (which always lives at >= nlocals) can ever reuse it.
-         * This is what keeps `local x = 5; print(x)` correct. */
+        /* A local is a PERSISTENT register: claim it straight from the SAME
+         * register pool as temporaries (c->freereg) and reserve it from
+         * further allocation (freereg only moves upward, never reuses a
+         * live local).  This is critical: the previous code used a
+         * separate `nlocals` counter that shared register space with the
+         * temp pool, so a new local's slot could collide with a temp
+         * register still live from a prior expression (e.g.
+         * `c = 3 < 10` left its FRESH temps at high regs, and a later
+         * `local d` claimed a slot that aliased one of them -> clobbered
+         * -> nil).  Claiming the local from freereg guarantees no local
+         * ever lands on a live temp and no temp ever lands on a live
+         * local: both draw from one monotonically-increasing pool. */
+        /* A local is a PERSISTENT slot in the compact [0..nlocals) region:
+         * it claims the next slot by count.  Crucially, the TEMP pool
+         * (c->freereg) is the high-water of registers ever used and must
+         * stay strictly above every live local slot.  We therefore also
+         * bump freereg past the new local so temps never alias it.  The
+         * temp pool is RECYCLED at the end of each statement (see the
+         * end-of-statement hook in parse_block) so it does not climb
+         * without bound and drift past a later compact local slot. */
         int lr = c->nlocals++;
-        /* Invariant: leave register slot (nlocals-1) reserved for the value
-         * the previous statement just wrote there (a local's slot or its
-         * temp).  So the temp pool floor and the next local both start at
-         * nlocals+1, never at nlocals.  This guarantees a later local's
-         * slot never aliases a still-live value, and that a C-call copyback
-         * into a low slot can never land on a local. */
-        if (c->freereg < c->nlocals + 1) c->freereg = c->nlocals + 1;
+        if (c->freereg < lr + 1) c->freereg = lr + 1;
         if (getenv("PFK_TRACE_LOCAL"))
-          fprintf(stderr, "  [LOCAL] declare '%s' at reg %d (nlocals now %d)\n",
-            names[i], lr, c->nlocals);
+          fprintf(stderr, "  [LOCAL] declare '%s' at reg %d (nlocals=%d freereg=%d)\n",
+            names[i], lr, c->nlocals, c->freereg);
         s->nextreg = lr + 1;
         declare_local(c, names[i], lr);
       }
@@ -690,8 +831,9 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       push_scope(c);
       {
         Scope *fs = &c->stack[c->nscope - 1];
-        int reg_i = c->nlocals++;                /* persistent local slot */
-        if (c->freereg < c->nlocals + 1) c->freereg = c->nlocals + 1;
+        /* Loop control local: compact slot + bump temp high-water past it. */
+        int reg_i = c->nlocals++;
+        if (c->freereg < reg_i + 1) c->freereg = reg_i + 1;
         fs->nextreg = reg_i + 1;
         declare_local(c, nm.name, reg_i);
       }
@@ -747,8 +889,9 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
          otherwise it is a param list `( ... )`. */
       if (!(peek(c).kind == T_OP && peek(c).op == LOP_LPAREN)) {
         Token nm2 = advance(c);
+        /* Function local: compact slot + bump temp high-water past it. */
         int reg_fn = c->nlocals++;
-        if (c->freereg < c->nlocals + 1) c->freereg = c->nlocals + 1;
+        if (c->freereg < reg_fn + 1) c->freereg = reg_fn + 1;
         declare_local(c, nm2.name, reg_fn);
       }
       if (match_op(c, LOP_LPAREN)) {

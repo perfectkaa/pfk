@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* ---------- helpers ---------- */
 
@@ -94,7 +95,10 @@ static TValue *res(lua_State *L, int i) {
 
 /* ---------- built-in C functions ---------- */
 
-/* print(...) */
+/* print(...) — reads ONLY up to top(L) args.  The caller (do_call in
+ * lvm.c) sets top(L) = narg before dispatching, so any garbage beyond
+ * that point is ignored.  This is critical: the C staging area [0..narg)
+ * is the *only* region the C fn may read. */
 static int l_print(lua_State *L) {
   int n = top(L);
   for (int i = 0; i < n; i++) {
@@ -443,6 +447,8 @@ void lua_pushcfunction_stub(lua_State *L, lua_CFunction f) {
 }
 
 /* ---------- register ---------- */
+extern int m_abs(lua_State *L);  /* defined in lmathlib.c */
+
 void luaopen_base(lua_State *L) {
   set_cfunc_global(L, "print", l_print);
   set_cfunc_global(L, "type", l_type);
@@ -467,6 +473,14 @@ void luaopen_base(lua_State *L) {
 
   /* PFK sugar helpers */
   set_cfunc_global(L, "pfkglobal", l_pfkglobal);
+
+  /* Register a few top-level aliases for the most common stdlib helpers
+   * so that simple scripts can call them without going through a table
+   * field access (which still relies on the stdlib sub-table plumbing).
+   * These are convenience aliases; the canonical form is `math.abs`,
+   * `string.upper`, etc. */
+  set_cfunc_global(L, "abs", m_abs);
+  set_num_global(L, "pi", M_PI);
 
   /* _VERSION and _G */
   set_str_global(L, "_VERSION", PFK_VERSION);

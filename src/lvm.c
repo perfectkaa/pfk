@@ -40,7 +40,11 @@ static int signext_sc(int sC) {
 /* Forward: recursive Lua call */
 static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresults);
 
-/* C call: args in [0..nargs), results in [0..nres). */
+/* C call: args in [0..nargs), results in [0..nres).
+ * NOTE: kept for the top-level path (lua_pcall) only.  The per-frame
+ * OP_CALL handler uses do_call() which inlines the same staging-copy
+ * logic with REVERSE-order copy so that source slots that are also
+ * targets (call_base+1 < narg) cannot be read after being overwritten. */
 static int call_c_abs(lua_State *L, T_Closure *cl, int nargs) {
   L->thread.top = nargs;
   int nres = cl->u.c.f(L);
@@ -73,18 +77,51 @@ static int do_call(lua_State *L, T_Closure *fcl, int reg_base, int a, int narg, 
   grow_stack(L, call_base + narg + 4);
 
   if (fcl->isC) {
-    for (int i = 0; i < narg; i++)
-      L->thread.stack[i] = L->thread.stack[call_base + 1 + i];
-    int cr = call_c_abs(L, fcl, narg);
-    /* Copy results back into the callee register.  The compiler always
-     * allocates a C callee in a dedicated TEMP register (fresh_reg() =
-     * max(freereg, local_hi)), which can never alias a live local, so this
-     * copyback is safe and gives value-position calls their result. */
+    /* Copy args into the absolute staging slots [0..narg).  The caller's
+     * argument slots are reg_base+a+1..a+narg; when a < narg these can
+     * ALIAS the staging slots, so a straight forward copy would clobber
+     * not-yet-copied sources.  Copy into a small local buffer first,
+     * then install it in [0..narg) before the C fn runs. */
+    TValue abuf[64];
+    int n = narg < 64 ? narg : 64;
+    for (int i = 0; i < n; i++)
+      abuf[i] = L->thread.stack[call_base + 1 + i];
+    for (int i = 0; i < n; i++)
+      L->thread.stack[i] = abuf[i];
+    L->thread.top = narg;
+    if (getenv("PFK_TRACE_CALL")) {
+      fprintf(stderr, "    [do_call] C fn call_base=%d narg=%d nres=%d (f=%p top=%d stacksize=%d)\n",
+              call_base, narg, nres, (void*)fcl->u.c.f,
+              L->thread.top, L->thread.stacksize);
+      for (int i = 0; i < narg; i++)
+        fprintf(stderr, "      arg[%d] tag=%d\n", i, L->thread.stack[i].tag);
+    }
+    int cr = fcl->u.c.f(L);
+    if (cr < 0) cr = 0;
+    if (getenv("PFK_TRACE_CALL")) {
+      fprintf(stderr, "      C returned nres=%d\n", cr);
+      for (int i = 0; i < cr; i++)
+        fprintf(stderr, "      result[%d] tag=%d\n", i, L->thread.stack[i].tag);
+    }
+    /* Copy up to cr results back into R(a) in the caller's frame.
+     * C callees are always in dedicated temp regs (never a live local)
+     * so this copyback is safe.  Slots cr..nres-1 are nil-filled.
+     *
+     * CRITICAL: when cr == 0 (the C fn produced no result, e.g. print),
+     * R(a) still holds the *function* we loaded before the call.  If
+     * the caller wanted a value (nres > 0) we must explicitly nil-fill
+     * R(a) so the caller does not mistake the function for the result. */
     if (nres > 0) {
-      int copyn = (nres <= cr) ? nres : cr;
-      if (copyn > cr) copyn = cr;
-      for (int i = 0; i < copyn; i++)
-        L->thread.stack[call_base + i] = L->thread.stack[i];
+      int copyn = cr;
+      if (copyn > nres) copyn = nres;
+      if (cr > 0) {
+        for (int i = 0; i < copyn; i++)
+          L->thread.stack[call_base + i] = L->thread.stack[i];
+      } else {
+        /* no results: nil-fill all requested slots */
+        for (int i = 0; i < nres; i++)
+          setnilvalue(&L->thread.stack[call_base + i]);
+      }
       for (int i = copyn; i < nres; i++)
         setnilvalue(&L->thread.stack[call_base + i]);
       L->thread.top = call_base + nres;
@@ -123,18 +160,26 @@ int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc) {
   T_Closure *cl = fn->u.cl;
   int nret;
   if (cl->isC) {
-    for (int i = 0; i < nargs; i++)
-      L->thread.stack[i] = L->thread.stack[base + 1 + i];
-    int cr = call_c_abs(L, cl, nargs);
-    int copyn = (nresults > 0 && nresults <= cr) ? nresults : cr;
-    if (copyn == 0 && nresults > 0) copyn = 1;
-    if (copyn > cr) copyn = cr;
-    for (int i = 0; i < copyn; i++)
-      L->thread.stack[base + i] = L->thread.stack[i];
-    if (nresults > 0) {
-      for (int i = copyn; i < nresults; i++)
+    /* Top-level chunk is C.  Args sit in [base+1 .. base+nargs).
+     * Stage them into [0..nargs) via a buffer (aliasing-safe), run
+     * the C fn, then publish its results into [base .. base+nret). */
+    TValue abuf[64];
+    int nn = nargs < 64 ? nargs : 64;
+    for (int i = 0; i < nn; i++)
+      abuf[i] = L->thread.stack[base + 1 + i];
+    for (int i = 0; i < nn; i++)
+      L->thread.stack[i] = abuf[i];
+    L->thread.top = nargs;
+    int cr = cl->u.c.f(L);
+    if (cr < 0) cr = 0;
+    int nret2 = cr;
+    if (nresults > 0 && nresults < nret2) nret2 = nresults;
+    if (nret2 > 0) {
+      for (int i = 0; i < nret2; i++)
+        L->thread.stack[base + i] = L->thread.stack[i];
+      for (int i = nret2; i < nresults; i++)
         setnilvalue(&L->thread.stack[base + i]);
-      L->thread.top = base + nresults;
+      L->thread.top = base + nret2;
     } else {
       L->thread.top = base;
     }
@@ -408,6 +453,9 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
       case OP_CALL: {
         int narg = b;
         int nres = c;
+        if (getenv("PFK_TRACE_CALL"))
+          fprintf(stderr, "  [OP_CALL] a=%d narg=%d nres=%d (R(a) pre tag=%d)\n",
+                  a, narg, nres, L->thread.stack[reg_base + a].tag);
         TValue *fnval = &L->thread.stack[reg_base + a];
         if (fnval->tag != LUA_TFUNCTION) {
           setnilvalue(dst);
@@ -415,6 +463,8 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
         }
         T_Closure *fcl = fnval->u.cl;
         do_call(L, fcl, reg_base, a, narg, nres);
+        if (getenv("PFK_TRACE_CALL"))
+          fprintf(stderr, "  [OP_CALL] post: R(a) tag=%d\n", L->thread.stack[reg_base + a].tag);
         break;
       }
 

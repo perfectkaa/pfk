@@ -20,3 +20,7 @@ PROGRESS.md
 
 # One-shot helper scripts
 untrack_progress.sh
+
+# Ad-hoc debug/probe test scratch files (not part of the `make test` suite)
+tests/_*.pfk
+tests/__pycache__/

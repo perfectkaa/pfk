@@ -52,7 +52,31 @@ static T_Table *get_subtable(lua_State *L, const char *name) {
   return val.u.tab;
 }
 
-/* 1-arg math funcs */
+/* 1-arg math funcs.  m_abs is extern so lbaselib.c can register a
+ * top-level `abs` alias; the others stay file-local. */
+int m_abs(lua_State *L);
+static int m_ceil(lua_State *L);
+static int m_floor(lua_State *L);
+static int m_sqrt(lua_State *L);
+static int m_sin(lua_State *L);
+static int m_cos(lua_State *L);
+static int m_tan(lua_State *L);
+static int m_asin(lua_State *L);
+static int m_acos(lua_State *L);
+static int m_exp(lua_State *L);
+static int m_log(lua_State *L);
+static int m_log10(lua_State *L);
+static int m_tanh(lua_State *L);
+static int m_sinh(lua_State *L);
+static int m_cosh(lua_State *L);
+
+int m_abs(lua_State *L) {
+  StkId p = stack(L);
+  double v = p->tag == LUA_TNUMBER ? p->u.n : 0;
+  top(L) = 0;
+  setnvalue(stack(L), fabs(v));
+  return 1;
+}
 #define MATH1(func, cfunc) \
 static int func(lua_State *L) { \
   StkId p = stack(L); \
@@ -62,7 +86,6 @@ static int func(lua_State *L) { \
   return 1; \
 }
 
-MATH1(m_abs, fabs)
 MATH1(m_ceil, ceil)
 MATH1(m_floor, floor)
 MATH1(m_sqrt, sqrt)

@@ -1,0 +1,17 @@
+-- PFK local-variable test: repeated local reads + local-in-expression.
+-- This was a known limitation; the persistent-local model now keeps each
+-- local slot stable so later statements can re-read it safely.
+
+local a = 5
+local b = 10
+
+print(a)            -- 5
+print(b)            -- 10
+print(a + b)        -- 15
+print(b - a)        -- 5
+print(a * b)        -- 50
+
+-- local used inside a chained expression
+local c = a + 1     -- 6
+print(c)            -- 6
+print(c * 2)        -- 12

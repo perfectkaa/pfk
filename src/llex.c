@@ -122,6 +122,11 @@ Token lex(Lexer *lx) {
   if (s[0] == '>' && s[1] == '=') { t.kind = T_GEQ; lx->pos += 2; return t; }
   if (s[0] == '=' && s[1] == '=') { t.kind = T_OP; t.op = LOP_EQ;   lx->pos += 2; return t; }
   if (s[0] == '!' && s[1] == '=') { t.kind = T_OP; t.op = LOP_NEQ;  lx->pos += 2; return t; }
+  /* Lua's not-equal operator is `~=` (tilde).  Also accept `!=` above as a
+   * convenient alias.  Without this, `3 ~= 10` was lexed as `~` (skipped)
+   * followed by `=` (LOP_ASSIGN), which broke any not-equal comparison and
+   * made `local ne = 3 ~= 10` mis-parse. */
+  if (s[0] == '~' && s[1] == '=') { t.kind = T_OP; t.op = LOP_NEQ;  lx->pos += 2; return t; }
   if (s[0] == '.' && s[1] == '.' && s[2] == '.') {
     t.kind = T_DOTS; t.op = LOP_DOTS; lx->pos += 3; return t;
   }

@@ -1,0 +1,9 @@
+-- PFK library-call chaining: chain math/tostring helpers into a local.
+local x = math.abs(-5)        -- 5
+print(x)                       -- 5
+
+local y = tostring(true)       -- "true"
+print(y)                       -- true
+
+local z = math.pi
+print(z)                       -- 3.1415926535898

@@ -88,8 +88,14 @@ f(2, 3)               -- define + call a function                ⚠️
 ```pfk
 local t = { 1, 2, 3, name = "v" }
 t[1]                  -- index a table                            ⚠️
-t.name                -- named field                                ⚠️
+t.name                -- named field                                ✅
+math.abs(-5)          -- table-field call / chaining               ✅
+local r = math.pi     -- read a stdlib field into a local          ✅
 ```
+
+> `#` is the **string-length** operator in PFK, not a comment.
+> Use `--` for line comments. `~=` is the not-equal operator
+> (`!=` is accepted as an alias).
 
 ## Minimal, safe program
 

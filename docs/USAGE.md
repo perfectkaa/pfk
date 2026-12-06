@@ -64,13 +64,19 @@ PFK is a deliberately small, experimental compiler. The following are
 **work-in-progress** (may hang or mis-evaluate):
 
 - Loop bodies that reference loop-local variables
-- Table field access for stdlib helpers (e.g. `string.upper`)
+- Recursive function calls
 - Multi-value `local` declarations
-- Nested / recursive function calls
 
-Globals, arithmetic/comparison/concatenation, `print`, single `local`
-declaration + read-back, and `if/while/for` structure are the dependable
-subset.
+The dependable, fully-tested subset (see `make test`):
+
+- Globals, arithmetic, comparisons (`== ~= < <= > >=`), string concat (`..`)
+- `print` and repeated local read-back
+- **Table-field calls / chaining** — e.g. `local x = math.abs(-5)`,
+  `tostring(true)`, `math.pi` (field access + call now threads results)
+- `if/while/for` structure
+
+> Note: PFK uses `#` as the string-length operator, so `#` is **not** a
+> comment. Use `--` for line comments.
 
 ## Sandbox
 
