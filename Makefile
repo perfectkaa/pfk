@@ -1,30 +1,80 @@
 CC      ?= cc
+# Phone-friendly defaults: -O2 (not -O3/Ofast) keeps the compile fast and
+# the binary's runtime heat low on Termux.  LTO/native are opt-in via `fast`.
 CFLAGS  ?= -O2 -Wall -Wextra -std=c11
 CPPFLAGS+= -Iinclude
-LDFLAGS ?= -lm
+LDFLAGS ?= -lm -lpthread
 
 SRC_DIR := src
 OBJ_DIR := build
 BIN     := pfk
 
+# Parallel build: use all available cores (Termux reports 8) so a full
+# `make` finishes in a few seconds instead of one serial pass.
+# The SERIAL build (no -j) is what used to "stuck" for minutes on a
+# phone: a single-core link of 20 objects + a heavy -O2 pass is slow
+# and heats the SoC.  Always use -j$(JOBS) (or `make quick`).
+JOBS ?= $(shell nproc 2>/dev/null || echo 4)
+
+# Make the default entry point the parallel one so a plain `make`
+# never stalls on a serial build.
+.DEFAULT_GOAL := all
+all: $(BIN)
+
+# Default build: all modules (coro, web, ai).
 SRCS := $(wildcard $(SRC_DIR)/*.c)
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 
-.PHONY: all clean test
-
-all: $(BIN)
+.PHONY: all clean test fast slim phone
 
 $(BIN): $(OBJS)
-	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS) -lm
+	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS)
 
+# Parallel by default (make -j).  The previous "stuck" serial link is
+# what overheated the phone; -j$(JOBS) spreads the 20 object compiles
+# across all cores and finishes in a few seconds.
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
 
+# Parallel rebuild of just the objects, then link once.
+# On Termux this is the main win: a stuck serial build becomes a fast
+# 8-core build.
+rebuild: clean
+	$(MAKE) -j$(JOBS) all
+
 clean:
 	rm -rf $(OBJ_DIR) $(BIN)
+
+# PFK 2.0 fast build: aggressive optimisation + LTO for tight numeric
+# loops (matmul, softmax, web request parsing).  Use on a desktop; on
+# a phone prefer the default `make` build to avoid thermal throttling.
+fast: clean
+	$(MAKE) -j$(JOBS) CFLAGS="-Ofast -march=native -flto -Wall -Wextra -std=c11" LDFLAGS="-lm -lpthread -flto"
+
+# Phone-friendly slim build: excludes web and ai modules to minimise
+# binary size and runtime memory.  Use when only core PFK + coroutines
+# are needed on a phone (e.g. Termux).
+slim: clean
+	$(MAKE) -j$(JOBS) BIN=pfk-slim CFLAGS="$(CFLAGS) -DPFK_SLIM" LDFLAGS="$(LDFLAGS)"
+
+# Phone-friendly: single worker thread (minimum heat) + -Os to shrink
+# the binary.  Use when you just need the smallest, coolest build.
+# NOTE: default build already uses 1 worker + idle sleep (PFK_GO_IDLE_SLEEP)
+# on phones, so `phone` is only needed for an extra-small -Os binary.
+phone: clean
+	@echo "Building with PFK_GO_POOL_SIZE=1 (single worker, minimum heat)"
+	$(MAKE) -j$(JOBS) CFLAGS="$(CFLAGS) -Os" LDFLAGS="$(LDFLAGS)"
+	@echo "Run with: PFK_GO_POOL_SIZE=1 PFK_GO_IDLE_SLEEP=10 ./$(BIN)"
+
+# Incremental fast build: compile ONLY changed .c files in parallel,
+# link once.  This is the fix for a stuck serial link on Termux:
+# a full clean build is slow + hot, but an incremental one re-uses
+# the existing .o files and finishes in a few seconds.
+quick:
+	$(MAKE) -j$(JOBS) all
 
 # Asserted tests: each stable-core test must produce correct output and exit 0.
 # All tests are file-based (stdin from /dev/null) so no terminal input is needed.
@@ -32,7 +82,9 @@ test: all
 	@echo "=== PFK Test Suite (file-based, no terminal input needed) ==="
 	@for t in tests/test.pfk tests/test_powmod.pfk tests/test_if.pfk \
 		tests/test_math.pfk tests/test_string.pfk tests/test_logical.pfk \
-		tests/test_locals.pfk tests/test_calls.pfk; do \
+		tests/test_locals.pfk tests/test_calls.pfk \
+		tests/test_go.pfk tests/test_universal.pfk tests/test_ai.pfk \
+		tests/test_web.pfk tests/test_fast.pfk; do \
 		echo "--- $$t"; \
 		./$(BIN) $$t </dev/null || { echo "FAILED: $$t"; exit 1; }; \
 	done

@@ -67,7 +67,17 @@ Token lex(Lexer *lx) {
     else if (len==6 && !strcmp(name,"repeat"))   t.kind = T_REPEAT;
     else if (len==5 && !strcmp(name,"until"))    t.kind = T_UNTIL;
     else if (len==8 && !strcmp(name,"function")) t.kind = T_FUNCTION;
+    else if (len==2 && !strcmp(name,"go"))       t.kind = T_GO;
+    else if (len==5 && !strcmp(name,"await"))    t.kind = T_AWAIT;
     else if (len==5 && !strcmp(name,"local"))    t.kind = T_LOCAL;
+    /* universal-mode aliases (optional, alongside the Lua keywords):
+     * `let` ~= `local`, `fn` ~= `function`, `match` (Rust-style),
+     * `goroutine`/`chan` (Go-style sugar over OP_GOSPAWN + lcoro2). */
+    else if (len==3 && !strcmp(name,"let"))      t.kind = T_LET;
+    else if (len==2 && !strcmp(name,"fn"))       t.kind = T_FN;
+    else if (len==5 && !strcmp(name,"match"))    t.kind = T_MATCH;
+    else if (len==9 && !strcmp(name,"goroutine")) t.kind = T_GOROUTINE;
+    else if (len==4 && !strcmp(name,"chan"))     t.kind = T_CHAN;
     else if (len==5 && !strcmp(name,"break"))    t.kind = T_BREAK;
     else if (len==6 && !strcmp(name,"return"))   t.kind = T_RETURN;
     else                                          t.kind = T_NAME;
@@ -121,6 +131,7 @@ Token lex(Lexer *lx) {
   if (s[0] == '<' && s[1] == '=') { t.kind = T_LEQ; lx->pos += 2; return t; }
   if (s[0] == '>' && s[1] == '=') { t.kind = T_GEQ; lx->pos += 2; return t; }
   if (s[0] == '=' && s[1] == '=') { t.kind = T_OP; t.op = LOP_EQ;   lx->pos += 2; return t; }
+  if (s[0] == '=' && s[1] == '>') { t.kind = T_OP; t.op = LOP_ARROW; lx->pos += 2; return t; }
   if (s[0] == '!' && s[1] == '=') { t.kind = T_OP; t.op = LOP_NEQ;  lx->pos += 2; return t; }
   /* Lua's not-equal operator is `~=` (tilde).  Also accept `!=` above as a
    * convenient alias.  Without this, `3 ~= 10` was lexed as `~` (skipped)

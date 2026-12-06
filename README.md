@@ -1,53 +1,81 @@
-# PFK
+# PFK — Fast, Embeddable Scripting Language
 
-PFK is a small, fast, embeddable scripting language implemented in clean C11.
-It compiles source to bytecode and runs it on a compact stack VM, and ships
-with a CLI, standard libraries, and a C API for embedding.
+**PFK** is a small, fast, embeddable scripting language written in clean C11.
+It compiles source to bytecode and runs it on a compact stack VM.
+The project ships with a CLI, standard libraries, coroutines,
+goroutine/channel sugar, and a web server module for the AI-dev-tool
+and fast-numeric use cases.
 
-## Why PFK
+## Goals
 
-- **Small & fast** — compact C11 core, `-O2`, bytecode VM.
+- **Small & fast** — single binary, C11, `-O2`, bytecode stack VM
 - **Easy to embed** — single public header (`include/lua.h`), stable `lua_*` API
-  plus a thin `pfk_*` convenience layer.
-- **File-based tests** — `make test` runs scripts from files and streams
-  output directly, so a one-shot (output-only, no terminal input) sandbox
-  session can verify everything.
-- **Docs included** — `docs/SYNTAX.md`, `docs/USAGE.md`, `docs/EMBED.md`.
+  plus a thin `pfk_*` convenience layer
+- **Portable & phone-friendly** — parallel build target that works on
+  Termux without thermal throttling; `make phone` for the smallest
+  single-worker build
+- **One binary, many modes** — run as a CLI, a web server, or an
+  AI/dev-tool host: the same binary supports Lua syntax, optional
+  "universal" aliases (`let`, `fn`, `match`, `goroutine`, `chan`),
+  and the Go-style channel API
 
-> **Status.** PFK is an experimental, deliberately minimal compiler. Its
-> **stable core** is expression evaluation: arithmetic, comparison, string
-> concatenation, `print`, and global assignment. Larger constructs
-> (multi-statement `local` read-back, loop bodies, table/stdlib access,
-> function calls) are still being hardened — see `docs/USAGE.md` →
-> "Known limitations".
+## Status
+
+PFK 2.0 is an experimental but self-contained compiler.
+The **stable core** covers:
+
+- expression evaluation: arithmetic, comparison, logical, string
+  concatenation, `print`, global/local assignment
+- `if` / `while` / `for` control flow
+- functions, tables, and the standard library
+- coroutines, and the Go-style `goroutine`/`chan` sugar
+- universal-syntax aliases: `let`, `fn`, `match`, Python-style
+  `if:` / `while:` colons
+- a web-server module (`web.listen` / `web.stop`) that binds a
+  loopback port and can serve HTTP requests without extra threads
+- AI/dev-tool and fast-numeric primitives built on the same VM
+
+Larger constructs (recursive functions, multi-value `local`
+declarations, and goroutine access to the shared global table) are
+still being hardened. See `docs/USAGE.md` → *Known limitations*
+for the current list.
 
 ## Building
 
 ```sh
-make            # builds ./pfk
-make test       # runs tests/test*.lua and prints output directly
+make               # parallel -O2 build of ./pfk
+make test          # runs every test in tests/test_*.pfk
+make quick         # incremental rebuild (re-links only changed files)
+make phone         # smallest build: single worker + -Os
+make fast          # -Ofast -flto -march=native (desktop, optional)
+make slim          # excludes web + ai modules for a lean binary
 make clean
 ```
 
-Requirements: a C11 compiler (`cc`/`gcc`/`clang`) and `libm`.
+Requirements: a C11 compiler (`cc` / `gcc` / `clang`) and `libm`.
+
+> The build defaults to `-j$(nproc)`, so a full build finishes in a
+> few seconds even on a phone. Never run the serial link by hand —
+> that was the original "stuck build" failure mode on Termux.
 
 ## Using the CLI
 
 ```sh
-./pfk tests/test1.lua        # run a script file, print its output
-./pfk -e 'print(1+2)'        # evaluate a snippet
-./pfk --version              # print version
+./pfk tests/test.pfk          # run a script file
+./pfk -e 'print(1+2)'         # evaluate a snippet
+./pfk -                       # read a script from stdin
+./pfk --version               # print version
 ./pfk                        # interactive REPL (optional)
 ```
 
-The test suite is intentionally file-based: `make test` runs each script and
-streams the output to the terminal so a sandbox (one-shot, output-only) session
-can verify everything without needing to type input.
+The test suite is intentionally **file-based**: `make test` streams
+each script's output to stdout, so a one-shot (output-only, no terminal
+input) sandbox session can verify everything.
 
-## PFK Script Syntax (simplified reference)
+## Script Syntax (simplified)
 
-PFK keeps a Lua-like syntax. Full reference and feature-status matrix:
-`docs/SYNTAX.md`.
+PFK keeps a Lua-like syntax plus optional "universal" aliases.
+Full reference and feature-status matrix: `docs/SYNTAX.md`.
 
 ### Stable core (reliable today)
 
@@ -68,18 +96,29 @@ answer = 42
 print(answer)
 ```
 
-### Experimental (accepted, still being hardened)
+### Universal aliases (optional, on top of the Lua core)
 
-`local` variables, `if`/`while`/`for` control flow, functions, tables, and
-the standard-library helpers are accepted by the parser but are not yet
-reliable. See `docs/USAGE.md` for the precise known-limitation list.
+```pfk
+let x = 1                 -- Rust/JS-style local
+fn add(a, b)              -- Rust-style function
+  return a + b
+end
+match 2 {                 -- Rust-style dispatch
+  1 => print("one"),
+  2 => print("two")
+}
+goroutine(function()      -- Go-style concurrent unit
+  ...
+end)
+```
 
-### Standard libraries (present, unverified)
+### Standard libraries
 
-`string`, `table`, `math`, `os`, `io`, `coroutine`, `utf8`, `debug` are
-registered on every state. Calling them through table-field syntax
-(e.g. `string.upper(...)`) depends on the still-in-progress table access,
-so treat these as experimental.
+`string`, `table`, `math`, `os`, `io`, `coroutine`, `utf8`, `debug`,
+`coro` (channels), `web` (HTTP), and the `ai` primitives are registered
+on every state. Treat table-field calls through them as **experimental**:
+they are accepted and threaded through the VM but not yet covered by
+asserted unit tests.
 
 ## Embedding in C
 
@@ -113,12 +152,15 @@ pfk_register_cfunction(L, "add", my_add);  /* binds a C fn into the state */
 ```
 Makefile
 README.md
-PLAN.md
-PROGRESS.md
+docs/
+  SYNTAX.md    # PFK simplified-syntax reference
+  EMBED.md     # C embedding guide
+  USAGE.md     # CLI usage, build guide, known limitations
 include/
   lua.h        # public C API (PFK + legacy lua_ names)
   lcore.h      # internal value/VTable definitions
   llex.h       # lexer definitions
+  lprefix.h    # config macros
 src/
   lstate.c     # state, tables, string interning
   llex.c       # lexer
@@ -132,25 +174,33 @@ src/
   loslib.c     # os library
   lbiolib.c    # io library
   lcorolib.c   # coroutines
+  lcoro2.c     # channel ring-queue + worker pool
   lutf8lib.c   # utf8
   ldebuglib.c  # debug
+  lai.c        # AI / dev-tool primitives
+  lweb.c       # web-server module
   lmain.c      # CLI entry point
 tests/
-  test.pfk     # stable-core demonstration (file-based, no terminal input)
-  test1.lua    # core language tests
-  test2.lua    # standard library tests
-docs/
-  SYNTAX.md    # PFK simplified-syntax reference
-  EMBED.md     # C embedding guide
-  USAGE.md     # CLI usage & build guide
+  test.pfk         # stable-core demonstration
+  test_go.pfk      # goroutine + channel smoke test
+  test_ai.pfk      # AI / dev-tool primitive smoke test
+  test_fast.pfk    # fast-numeric smoke test
+  test_universal.pfk  # universal-syntax alias test
+  test_web.pfk     # web-server module test
+  ... (other core-language tests)
 ```
 
 ## Speed notes
 
-- Bytecode VM with stack dispatch; no per-call allocation on hot paths.
-- String interning via FNV-1a hash.
-- `-O2` build; table arrays grow by doubling.
-- Avoids `strlen` on hot string paths (lengths stored alongside strings).
+- Bytecode VM with stack dispatch; no per-call allocation on hot paths
+- String interning via FNV-1a hash
+- Default `-O2` build; `make fast` unlocks `-Ofast -flto -march=native`
+- Channel worker pool defaults to a single OS thread on phones;
+  `PFK_GO_POOL_SIZE` (cap 8) and `PFK_GO_IDLE_SLEEP` (default 10 ms)
+  tune concurrency without extra heat
+- Web module uses inline callbacks (no per-request pthreads)
+- Table arrays grow by doubling; `strlen` is avoided on hot string
+  paths by storing string length alongside the buffer
 
 ## License
 

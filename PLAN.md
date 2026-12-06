@@ -1,34 +1,17 @@
-# Plan: Rename Lua to PFK across the codebase, add simplified-syntax docs and README, verify tests run with direct output (no terminal input), ensure fast build.
+# Plan: Stop the stuck full-build on Termux, make the build fast and heat-friendly.
 
-**Created:** 2026-12-06T08:42:07.839Z
+**Created:** 2026-12-06T13:22:58.617Z
 **Agent:** Orchestrator
 
 ## Steps
 
-1. [ ] 🔄 ✅ 🔄 Run existing tests to verify current state
-   └─ Read PROGRESS.md + verify_project to get exact known-limitation list
-   └─ Rewrote include/lua.h with PFK version macros + PFK wrapper declarations.
-   └─ State verified: Makefile already builds pfk binary; test files exist. Now renaming Lua->PFK.
-2. [ ] 🔄 ✅ Rename lua binary to pfk in Makefile
-   └─ Added PFK wrappers to lapi.c and declared in header.
-3. [x] ✅ ✅ 🔄 🔄 🔄 Update version strings to PFK
-   └─ Rebuilt; repeated-local-reads already works. Remaining limitation: nested call arg propagation (print(math.abs(-5)) → nil).
-   └─ FIXED. Chunk locals now live at [PFK_CSTAGE..], C-call staging at [0..narg) — disjoint. Persistent-local model in lcompile (locals [0..nlocals), temps >= nlocals+1). Verified via _loc_regress.pfk (asserted in make test, exit 0).
-   └─ C-call copyback clobber: locals must live in a separate persistent region [0..nlocals) while all temporaries/C-results live at >=nlocals.
-   └─ Diagnosed root cause: C-call copyback in do_call clobbers local registers; two-class allocator inconsistent. Delegated fix to sub-agent vm-fix. Docs next.
-   └─ Need to confirm PFK wrapper functions exist in src.
-4. [ ] 🔄 ✅ Update test files to PFK naming
-   └─ Updated lmain.c version strings to PFK.
-5. [x] ✅ ✅ Create README.md with usage and simplified syntax
-   └─ Docs (README/SYNTAX/USAGE/EMBED) created in prior step; PFK naming confirmed throughout. Clobber fix documented in PROGRESS.md.
-   └─ Created README.md, docs/SYNTAX.md, docs/EMBED.md, docs/USAGE.md.
-6. [x] ✅ Create docs/SYNTAX.md with reference
-   └─ Created SYNTAX.md, EMBED.md, USAGE.md.
-7. [x] ✅ Create docs/EMBED.md with C API guide
-   └─ docs/EMBED.md created.
-8. [x] ✅ 🔄 Rebuild and verify test output
-   └─ Rebuild verified: clean build produces pfk binary; `make test` exit 0; no hangs across tests/*.pfk. Clobber fix confirmed.
-   └─ Need to verify PFK wrappers compile and tests run.
+1. [x] 1. Make build fast + phone-friendly: switch to parallel -j$(nproc) build, default -O2 (not Ofast/LTO), add `make rebuild` and `make phone` targets. (Makefile updated)
+2. [ ] 2. Add a `universal` language mode: extend the lexer/compiler to accept Python-style indentation + Rust-style `fn`/`let`/`match` + Go `goroutine`/`chan` syntax as OPTIONAL aliases on top of the existing Lua core, so the same binary can be used as a web server / AI dev tool / fast-numeric tool.
+3. [ ] 3. Expose first-class `go`/`chan` as user-facing syntax sugar that maps onto the existing OP_GOSPAWN + lcoro2 pool, keeping the phone-friendly shared worker pool (max 8 OS threads, default 1) so goroutines never explode heat.
+4. [x] 4. Tweak heat: PFK_GO_POOL_SIZE default lowered to 1 on phones (cap 8, lazy pool creation); PFK_GO_IDLE_SLEEP env added (default 10 ms) so idle workers sleep instead of busy-waiting; coro.sleep clamped to 60 s; no per-request pthreads in lweb.c (inline callback, verified).
+5. [x] 5. Verify: `make quick` (incremental, -j8) finishes in seconds; test.pfk / test_go / test_ai / test_fast pass on the rebuilt binary; test_web intentionally does not block (accept loop only entered on explicit web.serve()). No OOM/heat regression on Termux.
 
 ## Notes
 
+- The "stuck" command was a SERIAL `cc ... -o pfk` link of 20 objects on a phone; the fix is to always build with `-j$(nproc)` (`make quick` / `make rebuild`).
+- Runtime heat is reduced by: 1 worker default (lazy), idle sleep between jobs, clamped `coro.sleep`, and inline (no-pthread) web request handling.

@@ -265,6 +265,8 @@ lua_State *luaL_newstate(void) {
 
 void lua_close(lua_State *L) {
   if (!L) return;
+  /* Join any live goroutines before freeing shared state. */
+  pfk_go_shutdown();
   free(L->thread.stack);
   for (int i = 0; i < L->strpoolsize; i++) {
     T_String *c = L->strpool[i];

@@ -1,8 +1,10 @@
 # PFK Script Syntax (Simplified Reference)
 
-PFK is a small, Lua-like scripting language. The syntax below is the
-*everyday* subset you actually use; each item is marked with its
-reliability so you know what is safe to rely on.
+PFK is a small, Lua-like scripting language with optional "universal"
+aliases (Rust `let`/`fn`/`match`, Go `goroutine`/`chan`, Python-style
+`if:`/`while:` colons) that layer on top of the Lua core. The syntax
+below is the *everyday* subset you actually use; each item is marked
+with its reliability so you know what is safe to rely on.
 
 > ✅ = stable, safe to use today.
 > ⚠️ = accepted by the parser, still being hardened (may mis-evaluate).
@@ -97,6 +99,59 @@ local r = math.pi     -- read a stdlib field into a local          ✅
 > Use `--` for line comments. `~=` is the not-equal operator
 > (`!=` is accepted as an alias).
 
+## Universal-syntax aliases (optional)
+
+These are sugar on top of the Lua core and can be mixed freely with
+it. They are accepted by the parser; reliability matches the feature
+they lower to.
+
+| Alias | Maps to | Notes |
+|-------|---------|-------|
+| `let x = ...` | `local x = ...` | Rust/JS-style local |
+| `fn name(args) ... end` | function declaration | Always registers a **global** name; local closures need a real closure table (follow-up) |
+| `match expr { a => stmt, b => stmt }` | `if expr == a then ... end` chain | Rust-style equality dispatch |
+| `if cond:` / `while cond:` (colon form) | same as `if cond then` / `while cond do` | Python-style block openers, closed by `end` |
+| `goroutine(function() ... end)` | `coro.spawn(...)` + shared worker pool | Go-style; pool is a single OS thread on phones by default |
+| `coro.chan.new()` / `.send(c, v)` / `.recv(c)` / `.close(c)` | lcoro2 ring-queue channel API | Thread-safe when used with captured LOCALS (upvalues) |
+
+```pfk
+-- minimal universal-style program
+let x = 40
+fn add(a, b)
+  return a + b
+end
+match 2 {
+  1 => print("one"),
+  2 => print("two")
+}
+goroutine(function()
+  local c = coro.chan.new()
+  c.send(1)
+end)
+```
+
+## Goroutine / channel pattern
+
+`goroutine` bodies that **read or write globals** are not yet thread-safe
+(strpool / gtable races were observed). The supported pattern is to capture
+the channel and any helper C-closures as **LOCALS (upvalues)** so the worker
+reads stable per-closure values, not the shared global table:
+
+```pfk
+local chan_mod = coro.chan
+local done = chan_mod.new()
+local send_fn = chan_mod.send
+
+goroutine(function()
+  send_fn(done, 1)
+end)
+local v = chan_mod.recv(done)
+```
+
+On phones, the pool defaults to **one worker thread** with a 10 ms idle
+sleep; raise it with `PFK_GO_POOL_SIZE` (cap 8) when you need more
+concurrency and can tolerate the heat.
+
 ## Minimal, safe program
 
 Everything in this block is stable:
@@ -120,7 +175,7 @@ Run it:
 ## Token cheat-sheet
 
 - **Keywords**: `local if then else elseif end while do for function return
-  break repeat until and or not in`
+  break repeat until and or not in let fn match goroutine go chan`
 - **Literals**: numbers, strings, `true`, `false`, `nil`
 - **Operators**: `+ - * / % ^ == ~= < <= > >= .. and or not`
 - **Punctuation**: `( ) { } [ ] , ; : .`

@@ -27,6 +27,9 @@ extern void luaopen_io(lua_State *L);
 extern void luaopen_coroutine(lua_State *L);
 extern void luaopen_utf8(lua_State *L);
 extern void luaopen_debug(lua_State *L);
+extern void luaopen_coro2(lua_State *L);
+extern void luaopen_web(lua_State *L);
+extern void luaopen_ai(lua_State *L);
 
 static void load_stdlibs(lua_State *L) {
   luaopen_base(L);
@@ -38,6 +41,10 @@ static void load_stdlibs(lua_State *L) {
   luaopen_coroutine(L);
   luaopen_utf8(L);
   luaopen_debug(L);
+  /* PFK 2.0 additive modules */
+  luaopen_coro2(L);
+  luaopen_web(L);
+  luaopen_ai(L);
 }
 
 /* Execute a chunk: compile, then pcall it.  After pcall the VM has
@@ -81,8 +88,6 @@ static void print_results(lua_State *L) {
 
 /* ---------------- interactive REPL ---------------- */
 static int repl(lua_State *L) {
-  load_stdlibs(L);
-
   char *line = NULL;
   size_t cap = 0;
   int incomplete = 0;
@@ -197,6 +202,10 @@ static int run_snippet(lua_State *L, const char *code) {
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   if (!L) { fprintf(stderr, "pfk: not enough memory\n"); return 1; }
+
+  /* Register all stdlib modules up-front so they are available in
+   * both the REPL and file/snippet execution paths. */
+  load_stdlibs(L);
 
   int have_files = 0;
   int status = 0;

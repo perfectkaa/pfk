@@ -133,6 +133,7 @@ typedef enum {
   OP_SETG,      /* [A][sBx]    G[k[A]]=R(sBx) */
   OP_NEWTABLE,
   OP_CLOSURE,   /* [A][sBx]    R(A)=closure(proto[sBx]) */
+  OP_GOSPAWN,   /* [A][B][C]   spawn goroutine: run R(A) with R(A+1)..R(A+B); C=ignore result. R(A)=goroutine id */
   OP_NUM
 } OpCode;
 
@@ -249,6 +250,29 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name);
 int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc);
 int lua_call (lua_State *L, int nargs, int nresults);
 
+/* Goroutine spawn helper (lvm.c): run fcl with args already staged in
+ * the C-call staging region.  Jobs are enqueued on a shared worker
+ * pool (default 2 OS threads; configurable via PFK_GO_POOL_SIZE,
+ * capped by sysconf(_SC_NPROCESSORS_ONLN)).  Returns a handle id
+ * (>=0) on success, or -1 on failure. */
+int pfk_go_spawn(lua_State *L, T_Closure *fcl, int nargs);
+
+/* Signal all live goroutines to stop, drain the pool, join workers,
+ * and free the pool.  Must be called before lua_close() to avoid
+ * use-after-free on the shared gtable/strpool.  Defined in lvm.c. */
+void pfk_go_shutdown(void);
+
+/* Global flag set by pfk_go_shutdown(); checked by web.serve() and
+ * other blocking C loops so they can exit before shared state is freed.
+ * Defined in lvm.c. */
+extern volatile int go_shutdown;
+
+/* Run a C callback on the shared worker pool without spawning a new
+ * OS thread.  Used by lweb.c to handle HTTP requests on the pool.
+ * If the pool is not ready, the callback runs inline on the caller.
+ * Defined in lvm.c. */
+void pfk_go_run_on_worker(int (*run)(void *), void *arg);
+
 /* standard library entry points */
 void luaopen_base(lua_State *L);
 void luaopen_string(lua_State *L);
@@ -259,6 +283,11 @@ void luaopen_io(lua_State *L);
 void luaopen_coroutine(lua_State *L);
 void luaopen_utf8(lua_State *L);
 void luaopen_debug(lua_State *L);
+
+/* PFK 2.0 additive modules */
+void luaopen_coro2(lua_State *L);   /* `go`, `coro`, `chan` */
+void luaopen_web(lua_State *L);     /* HTTP server module `web` */
+void luaopen_ai(lua_State *L);      /* tensor/ML module `ai` */
 
 #include "lua.h"
 

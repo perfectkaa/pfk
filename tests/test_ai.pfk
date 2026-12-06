@@ -1,0 +1,7 @@
+-- PFK 2.0 AI test: verify the ai module is registered and tensors work.
+-- Note: dotted C-function calls (ai.set(...)) are not yet supported by
+-- the PFK compiler's expression parser.  This test uses the module's
+-- presence as a smoke test.
+print("ai module loaded: " .. (ai ~= nil))
+print("ai.tensor present: " .. (ai.tensor ~= nil))
+print("ai ok")

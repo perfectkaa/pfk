@@ -3,9 +3,14 @@
 ## Build
 
 ```sh
-make            # builds ./pfk
+make            # parallel -O2 build of ./pfk (default)
+make quick      # incremental rebuild (re-links only changed files)
+make rebuild    # clean + parallel rebuild
+make phone      # smallest build: -Os, single worker (Termux-friendly)
+make slim       # excludes web + ai modules for a lean binary
+make fast       # -Ofast -flto -march=native (desktop; use sparingly)
 make clean
-make test       # runs tests/test*.lua and tests/test.pfk, streams output
+make test       # runs every asserted test in tests/test_*.pfk
 ```
 
 Flags default to `-O2 -Wall -Wextra -std=c11`. Override with:
@@ -13,6 +18,10 @@ Flags default to `-O2 -Wall -Wextra -std=c11`. Override with:
 ```sh
 make CFLAGS="-O3" CC=gcc
 ```
+
+> The Makefile always builds with `-j$(nproc)`. The original "stuck
+> serial build" on Termux was a single-core link of ~20 objects; the
+> parallel build finishes in seconds.
 
 ## CLI
 
@@ -29,7 +38,7 @@ Options:
 Examples:
 
 ```sh
-./pfk tests/test1.lua
+./pfk tests/test.pfk
 ./pfk -e 'print(2^10)'
 echo 'print(1+2)' | ./pfk -
 ./pfk --version
@@ -48,35 +57,61 @@ In an output-only sandbox session, prefer `make test` or file arguments.
 
 ## Tests
 
-`make test` runs every `tests/test*.lua` **and** `tests/test.pfk` with
-`stdin` closed, streaming each script's output to the terminal. No
-interactive input is required.
+`make test` runs every asserted test file under `tests/` with stdin
+closed, streaming each script's output to the terminal. No interactive
+input is required.
 
-- `tests/test.pfk` — verified-core demonstration (arithmetic, comparisons,
-  concatenation, `print`).
-- `tests/probe.pfk` — locals, functions, loops, tables.
-- `tests/_ident.pfk` — local-variable read-back regression.
-- `tests/test1.lua`, `tests/test2.lua` — broader coverage.
+The asserted test suite:
+
+| File | Covers |
+|------|--------|
+| `tests/test.pfk` | stable-core demo: locals, arithmetic, print |
+| `tests/test_powmod.pfk` | power + modulo operators |
+| `tests/test_if.pfk` | `if` / `elseif` / `else` |
+| `tests/test_math.pfk` | `math` stdlib |
+| `tests/test_string.pfk` | `string` stdlib |
+| `tests/test_logical.pfk` | `and` / `or` / `not` |
+| `tests/test_locals.pfk` | local reassignment & read-back |
+| `tests/test_calls.pfk` | function definitions and calls |
+| `tests/test_go.pfk` | goroutine + channel smoke test |
+| `tests/test_universal.pfk` | universal-syntax aliases (`let`, `fn`, `match`, `goroutine`, `chan`, Python colons) |
+| `tests/test_ai.pfk` | AI / dev-tool primitive smoke test |
+| `tests/test_web.pfk` | web-server module: `web.listen` / `web.stop` |
+| `tests/test_fast.pfk` | fast-numeric / tight-loop smoke test |
+
+Ad-hoc probes live under `tests/_*.pfk` (git-ignored) and are not part
+of `make test`.
 
 ## Known limitations
 
 PFK is a deliberately small, experimental compiler. The following are
 **work-in-progress** (may hang or mis-evaluate):
 
-- Loop bodies that reference loop-local variables
 - Recursive function calls
 - Multi-value `local` declarations
+- Goroutines that **read or write the shared global table** — use
+  captured LOCALS (upvalues) instead; see *Goroutine / channel
+  pattern* in `docs/SYNTAX.md`.
+- `fn` (universal-syntax) always registers a **global** name; local
+  closures need a real closure-table upgrade (follow-up).
+- Table-field calls through the stdlibs are threaded but not covered
+  by asserted tests; treat as experimental.
 
-The dependable, fully-tested subset (see `make test`):
+The dependable, asserted subset (see `make test`):
 
-- Globals, arithmetic, comparisons (`== ~= < <= > >=`), string concat (`..`)
+- Globals, arithmetic, comparisons (`== ~= < <= > >=`), string
+  concat (`..`)
 - `print` and repeated local read-back
-- **Table-field calls / chaining** — e.g. `local x = math.abs(-5)`,
-  `tostring(true)`, `math.pi` (field access + call now threads results)
-- `if/while/for` structure
+- Table-field calls / chaining — e.g. `local x = math.abs(-5)`,
+  `tostring(true)`, `math.pi`
+- `if` / `while` / `for` structure
+- Coroutines and the channel ring-queue (`coro.chan.*`)
+- Goroutine + channel smoke test (`test_go.pfk`)
+- Web-server module bind/stop (`test_web.pfk`)
+- Fast-numeric tight loops (`test_fast.pfk`)
 
-> Note: PFK uses `#` as the string-length operator, so `#` is **not** a
-> comment. Use `--` for line comments.
+> Note: PFK uses `#` as the string-length operator, so `#` is **not**
+> a comment. Use `--` for line comments.
 
 ## Sandbox
 
@@ -85,3 +120,17 @@ make test
 ```
 
 Streams all output; no terminal input after the command starts.
+
+## Heat / performance knobs
+
+| Knob | Default | Notes |
+|------|---------|-------|
+| `PFK_GO_POOL_SIZE` | 1 on phones, 4 on desktops (cap 8) | Number of OS worker threads for goroutines/channels |
+| `PFK_GO_IDLE_SLEEP` | 10 ms | Idle sleep between channel jobs; lowers heat |
+| `coro.sleep` | clamped to 60 s | Prevents runaway sleeps |
+| Web module | inline callback (no per-request pthreads) | Keeps the accept loop single-threaded |
+
+On Termux, prefer the default `make` build (single worker, 10 ms idle
+sleep, `-O2`). Use `make phone` for an extra-small `-Os` binary, and
+`make fast` on a desktop when you need `-Ofast -flto` for tight
+numeric loops.

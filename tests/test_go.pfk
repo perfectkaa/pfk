@@ -1,0 +1,27 @@
+-- PFK 2.0 goroutine + channel test.
+--
+-- Demonstrates `go` running a closure on the shared worker pool and a
+-- channel used to signal completion back to the main thread.  Kept tiny
+-- to avoid heat/OOM on Termux.
+--
+-- KNOWN LIMITATION (thread-safety): goroutines that READ OR WRITE
+-- GLOBALS on the shared state are not yet safe (strpool/gtable races
+-- were observed).  The supported pattern is to CAPTURE the channel and
+-- helper C-closures as LOCALS (upvalues) so the worker reads stable
+-- per-closure values, not the shared global table.  This test follows
+-- that pattern.  See docs/USAGE.md -> "Known limitations".
+local chan_mod = coro.chan
+local done = chan_mod.new()
+local send_fn = chan_mod.send
+local recv_fn = chan_mod.recv
+
+go(function()
+  send_fn(done, 1)
+end)
+local v = recv_fn(done)
+if v == 1 then
+  print("go/chan: ok")
+else
+  print("go/chan: FAIL")
+end
+print("main: done")

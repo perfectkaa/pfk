@@ -11,6 +11,11 @@ typedef enum {
   T_NIL, T_TRUE, T_FALSE, T_AND, T_OR, T_NOT,
   T_IF, T_THEN, T_ELSE, T_END, T_DO, T_WHILE, T_FOR, T_IN,
   T_REPEAT, T_UNTIL, T_FUNCTION, T_LOCAL, T_BREAK, T_RETURN,
+  T_GO, T_AWAIT,
+  /* PFK universal mode (optional syntax aliases on top of the Lua core):
+   * `let` ~ `local`, `fn` ~ `function`, `match` + `=>` (Rust-style),
+   * `goroutine` / `chan` (Go-style sugar mapping to OP_GOSPAWN + lcoro2). */
+  T_LET, T_FN, T_MATCH, T_GOROUTINE, T_CHAN,
   T_LEQ, T_GEQ, T_CONCAT, T_DOTS
 } TokKind;
 
@@ -44,6 +49,7 @@ typedef enum {
 #define LOP_NEQ    1014
 #define LOP_LEQ    1015
 #define LOP_GEQ    1016
+#define LOP_ARROW  1017  /* '=>' Rust-style match arm / lambda sugar */
 
 typedef struct {
   TokKind kind;

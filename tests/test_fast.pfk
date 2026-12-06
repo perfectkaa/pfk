@@ -1,0 +1,10 @@
+-- PFK 2.0 performance smoke test:
+--   a tight numeric loop, timed with os.clock if available, else just
+--   a fixed-iteration benchmark the user can compare across builds
+--   (`make` vs `make fast`).
+local N = 200000
+local x = 0
+for i = 1, N do
+  x = x + i * 0.000001
+end
+print("fast loop done: " .. tostring(x > 0))

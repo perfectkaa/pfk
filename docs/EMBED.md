@@ -85,9 +85,51 @@ else if (t == LUA_TTABLE)   /* lua_next / lua_gettable */
 else if (t == LUA_TBOOLEAN) int b = lua_toboolean(L, -1);
 ```
 
+## Channels / goroutines from C
+
+The lcoro2 module exposes `coro.chan.*` to PFK scripts. From C you
+can drive the same ring-queue directly:
+
+```c
+#include "lcore.h"   /* or the appropriate internal header */
+
+coro_chan_t *c = coro_chan_new();
+coro_chan_send(c, 42);
+long v;
+coro_chan_recv(c, &v);
+coro_chan_close(c);
+```
+
+(Exact C API surface may evolve; the PFK-level `coro.chan` API is
+the stable contract.)
+
+## Web server module
+
+The `web` module registers three functions on every state:
+
+- `web.listen(port)` — bind a loopback TCP port, return a server handle
+- `web.stop(srv)`    — close the listener
+- `web.serve(srv, handler)` — enter the accept loop; `handler` is an
+  inline C callback (no per-request pthreads)
+
+From C, drive it with `pfk_call_string`:
+
+```c
+pfk_call_string(L,
+  "local s = web.listen(18080)\n"
+  "web.serve(s, function(req)\n"
+  "  print(req.body)\n"
+  "end)\n", 0);
+```
+
+On phones, keep the accept loop single-threaded; the pool defaults to
+one worker with a 10 ms idle sleep to limit heat.
+
 ## Performance tips
 
-- Build with `-O2`.
+- Build with `-O2` (default); use `make fast` for desktop `-Ofast -flto`.
 - Prefer `lua_rawget` / `lua_rawset` when no metamethods are involved.
 - Cache C-function values on the stack instead of re-pushing each call.
 - Use `lua_pushlstring` with known lengths to avoid hidden `strlen`.
+- Cap goroutine pool size with `PFK_GO_POOL_SIZE` (default 1 on phones,
+  max 8) and tune `PFK_GO_IDLE_SLEEP` (default 10 ms) for heat.

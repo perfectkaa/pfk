@@ -1,0 +1,11 @@
+-- PFK 2.0 web-server smoke test:
+--   verify web module + listen/stop work without entering the
+--   blocking accept loop (loopback round-trip is in the integration suite).
+local ok = (web ~= nil) and (web.listen ~= nil) and (web.stop ~= nil)
+print("web module present: " .. tostring(ok))
+
+local srv = web.listen(18080)
+print("listener bound: " .. tostring(srv ~= nil))
+
+web.stop(srv)
+print("web ok")

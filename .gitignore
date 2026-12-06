@@ -24,3 +24,9 @@ untrack_progress.sh
 # Ad-hoc debug/probe test scratch files (not part of the `make test` suite)
 tests/_*.pfk
 tests/__pycache__/
+
+# Ad-hoc debug/probe output files at repo root
+out_dbg_*.pfk
+out_*.tmp
+out_check.txt
+t1.tmp
