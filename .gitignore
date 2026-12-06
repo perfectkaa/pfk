@@ -17,3 +17,6 @@ __pycache__/
 
 # Progress log (generated each session)
 PROGRESS.md
+
+# One-shot helper scripts
+untrack_progress.sh
