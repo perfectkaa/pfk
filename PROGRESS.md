@@ -802,3 +802,5 @@ git status --short | wc -l → exit 0
 - [11:30:07] [Orchestrator] $ file lua 2>/dev/null | head -1; echo "size: $(stat -c %s lua 2>/dev/null)" → exit 0
 - [11:30:09] [Orchestrator] **write_file** wrote .gitignore (162b)
 - [11:30:22] [Orchestrator] $ git branch -M main 2>&1; git push -u origin main 2>&1 | tail -15; echo "PUSH_EXIT=${PIPESTATUS[0]}" → exit 2
+- [11:30:31] [Orchestrator] $ git status -sb | head -3; echo "---"; git log --oneline -2; echo "--- remote tracking ---"; git ls-remote --heads origin → exit 0
+- [11:31:59] [Orchestrator] $ cd /data/data/com.termux/files/home/projects/pfk && git status && echo "-----" && git log --oneline -10 && echo "----- REMOTE -----" && git remote -v && echo "----- TRACKING -----" && git branch -vv → exit 0
