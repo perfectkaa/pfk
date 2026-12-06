@@ -1,0 +1,186 @@
+/* lmathlib.c — math standard library.
+ *
+ *  Provides: abs, ceil, floor, sqrt, sin, cos, tan, asin, acos,
+ *            atan, atan2, exp, log, log10, pow, mod, fmod,
+ *            max, min, random, randomseed, huge, inf, pi.
+ */
+#include "lcore.h"
+#include "lua.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void set_cfunc_in_table(lua_State *L, T_Table *parent, const char *name, lua_CFunction f) {
+  TValue key, val;
+  T_String *s = intern_string(L, name, (unsigned int)strlen(name));
+  setstrvalue(&key, s);
+  T_Closure *cl = (T_Closure *)malloc(sizeof(T_Closure));
+  cl->isC = 1;
+  cl->u.c.f = f;
+  cl->u.c.nup = 0;
+  cl->u.c.upval = NULL;
+  setclvalue(&val, cl);
+  table_set(L, parent, &key, &val);
+}
+
+static void set_num_in_table(lua_State *L, T_Table *parent, const char *name, double v) {
+  TValue key, val;
+  T_String *s = intern_string(L, name, (unsigned int)strlen(name));
+  setstrvalue(&key, s);
+  setnvalue(&val, v);
+  table_set(L, parent, &key, &val);
+}
+
+static T_Table *get_subtable(lua_State *L, const char *name) {
+  TValue key, val;
+  T_String *s = intern_string(L, name, (unsigned int)strlen(name));
+  setstrvalue(&key, s);
+  table_get(L, L->gtable, &key, &val);
+  if (val.tag != LUA_TTABLE) {
+    T_Table *t = (T_Table *)malloc(sizeof(T_Table));
+    memset(t, 0, sizeof(*t));
+    t->array = (TValue *)calloc(1, sizeof(TValue));
+    setnilvalue(&t->array[0]);
+    t->nasize = 0;
+    t->hash = (T_Node *)calloc(16, sizeof(T_Node));
+    t->nhsize = 16;
+    t->metatable = NULL;
+    settabvalue(&val, t);
+    table_set(L, L->gtable, &key, &val);
+    return t;
+  }
+  return val.u.tab;
+}
+
+/* 1-arg math funcs */
+#define MATH1(func, cfunc) \
+static int func(lua_State *L) { \
+  StkId p = stack(L); \
+  double v = p->tag == LUA_TNUMBER ? p->u.n : 0; \
+  top(L) = 0; \
+  setnvalue(stack(L), cfunc(v)); \
+  return 1; \
+}
+
+MATH1(m_abs, fabs)
+MATH1(m_ceil, ceil)
+MATH1(m_floor, floor)
+MATH1(m_sqrt, sqrt)
+MATH1(m_sin, sin)
+MATH1(m_cos, cos)
+MATH1(m_tan, tan)
+MATH1(m_asin, asin)
+MATH1(m_acos, acos)
+MATH1(m_exp, exp)
+MATH1(m_log, log)
+MATH1(m_log10, log10)
+MATH1(m_tanh, tanh)
+MATH1(m_sinh, sinh)
+MATH1(m_cosh, cosh)
+
+/* 2-arg math funcs */
+static int m_atan2(lua_State *L) {
+  double y = stack(L)->u.n;
+  double x = (stack(L)+1)->u.n;
+  top(L) = 0;
+  setnvalue(stack(L), atan2(y, x));
+  return 1;
+}
+
+static int m_mod(lua_State *L) {
+  double a = stack(L)->u.n;
+  double b = (stack(L)+1)->u.n;
+  double r = fmod(a, b);
+  /* Lua mod: same sign as b */
+  if ((r != 0) && ((r < 0) != (b < 0))) r += b;
+  top(L) = 0;
+  setnvalue(stack(L), r);
+  return 1;
+}
+
+static int m_pow(lua_State *L) {
+  double a = stack(L)->u.n;
+  double b = (stack(L)+1)->u.n;
+  top(L) = 0;
+  setnvalue(stack(L), pow(a, b));
+  return 1;
+}
+
+static int m_fmod(lua_State *L) {
+  double a = stack(L)->u.n;
+  double b = (stack(L)+1)->u.n;
+  top(L) = 0;
+  setnvalue(stack(L), fmod(a, b));
+  return 1;
+}
+
+static int m_max(lua_State *L) {
+  double mx = stack(L)->u.n;
+  for (int i = 1; i < top(L); i++) {
+    double v = (stack(L)+i)->u.n;
+    if (v > mx) mx = v;
+  }
+  top(L) = 0;
+  setnvalue(stack(L), mx);
+  return 1;
+}
+
+static int m_min(lua_State *L) {
+  double mn = stack(L)->u.n;
+  for (int i = 1; i < top(L); i++) {
+    double v = (stack(L)+i)->u.n;
+    if (v < mn) mn = v;
+  }
+  top(L) = 0;
+  setnvalue(stack(L), mn);
+  return 1;
+}
+
+static int m_random(lua_State *L) {
+  if (top(L) == 0) {
+    double v = (double)rand() / RAND_MAX;
+    top(L) = 0;
+    setnvalue(stack(L), v);
+    return 1;
+  }
+  int n = (int)(stack(L)->u.n);
+  if (n < 1) n = 1;
+  int v = rand() % n;
+  top(L) = 0;
+  setnvalue(stack(L), v);
+  return 1;
+}
+
+static int m_randomseed(lua_State *L) {
+  srand((unsigned int)(stack(L)->u.n));
+  top(L) = 0;
+  return 0;
+}
+
+void luaopen_math(lua_State *L) {
+  T_Table *lib = get_subtable(L, "math");
+  set_cfunc_in_table(L, lib, "abs", m_abs);
+  set_cfunc_in_table(L, lib, "ceil", m_ceil);
+  set_cfunc_in_table(L, lib, "floor", m_floor);
+  set_cfunc_in_table(L, lib, "sqrt", m_sqrt);
+  set_cfunc_in_table(L, lib, "sin", m_sin);
+  set_cfunc_in_table(L, lib, "cos", m_cos);
+  set_cfunc_in_table(L, lib, "tan", m_tan);
+  set_cfunc_in_table(L, lib, "asin", m_asin);
+  set_cfunc_in_table(L, lib, "acos", m_acos);
+  set_cfunc_in_table(L, lib, "atan", m_atan2);
+  set_cfunc_in_table(L, lib, "atan2", m_atan2);
+  set_cfunc_in_table(L, lib, "exp", m_exp);
+  set_cfunc_in_table(L, lib, "log", m_log);
+  set_cfunc_in_table(L, lib, "log10", m_log10);
+  set_cfunc_in_table(L, lib, "pow", m_pow);
+  set_cfunc_in_table(L, lib, "mod", m_mod);
+  set_cfunc_in_table(L, lib, "fmod", m_fmod);
+  set_cfunc_in_table(L, lib, "max", m_max);
+  set_cfunc_in_table(L, lib, "min", m_min);
+  set_cfunc_in_table(L, lib, "random", m_random);
+  set_cfunc_in_table(L, lib, "randomseed", m_randomseed);
+  set_num_in_table(L, lib, "pi", M_PI);
+  set_num_in_table(L, lib, "huge", INFINITY);
+  set_num_in_table(L, lib, "inf", INFINITY);
+}

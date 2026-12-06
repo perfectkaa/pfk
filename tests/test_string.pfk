@@ -1,0 +1,4 @@
+local s = "hello"
+local e = "\n"
+print(s)            -- hello
+print(e)            -- <newline>

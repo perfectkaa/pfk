@@ -1,0 +1,4 @@
+-- PFK stable-core test: file-based, no terminal input, output asserted.
+local a = 1 + 2
+local b = a * 3
+print(b)            -- 9

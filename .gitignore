@@ -1,0 +1,16 @@
+# Build artifacts
+/build/
+/pfk
+/lua
+*.o
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Session / agent artifacts
+.agent-session.json
+
+# OS / editor noise
+.DS_Store
+*.swp

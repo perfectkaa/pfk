@@ -1,0 +1,4 @@
+local p = 10 ^ 2
+local m = 7 % 3
+print(p)            -- 100
+print(m)            -- 1
