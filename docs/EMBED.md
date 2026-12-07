@@ -85,23 +85,20 @@ else if (t == LUA_TTABLE)   /* lua_next / lua_gettable */
 else if (t == LUA_TBOOLEAN) int b = lua_toboolean(L, -1);
 ```
 
-## Channels / goroutines from C
+## Channels / goroutines
 
-The lcoro2 module exposes `coro.chan.*` to PFK scripts. From C you
-can drive the same ring-queue directly:
+Concurrent units are driven from PFK scripts via the `coro` module
+(`coro.chan.new()`, `.send()`, `.recv()`, `.close()`), not from a C
+ring-queue API. The stable contract is the PFK-level `coro.chan`
+surface; the C-side worker pool is internal to `lvm.c` and is tuned
+at runtime with `PFK_GO_POOL_SIZE` / `PFK_GO_IDLE_SLEEP` rather than a
+public C handle.
 
-```c
-#include "lcore.h"   /* or the appropriate internal header */
-
-coro_chan_t *c = coro_chan_new();
-coro_chan_send(c, 42);
-long v;
-coro_chan_recv(c, &v);
-coro_chan_close(c);
-```
-
-(Exact C API surface may evolve; the PFK-level `coro.chan` API is
-the stable contract.)
+From C you can spawn a goroutine by calling the global `go` through
+`pfk_call_string`, or register your own C worker and call
+`pfk_go_run_on_worker()` (declared in `include/lcore.h`, an internal
+header) to run a callback on the shared pool without spawning a new OS
+thread.
 
 ## Web server module
 
@@ -131,5 +128,6 @@ one worker with a 10 ms idle sleep to limit heat.
 - Prefer `lua_rawget` / `lua_rawset` when no metamethods are involved.
 - Cache C-function values on the stack instead of re-pushing each call.
 - Use `lua_pushlstring` with known lengths to avoid hidden `strlen`.
-- Cap goroutine pool size with `PFK_GO_POOL_SIZE` (default 1 on phones,
-  max 8) and tune `PFK_GO_IDLE_SLEEP` (default 10 ms) for heat.
+- Cap goroutine pool size with `PFK_GO_POOL_SIZE` (default 1, capped
+  at `min(8, nproc)`; the pool is lazy so 0 threads if no `go`) and
+  tune `PFK_GO_IDLE_SLEEP` (default 10 ms, set 0 to disable) for heat.

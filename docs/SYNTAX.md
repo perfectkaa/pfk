@@ -148,9 +148,12 @@ end)
 local v = chan_mod.recv(done)
 ```
 
-On phones, the pool defaults to **one worker thread** with a 10 ms idle
-sleep; raise it with `PFK_GO_POOL_SIZE` (cap 8) when you need more
-concurrency and can tolerate the heat.
+The worker pool is created **lazily** and defaults to **one worker
+thread** with a 10 ms idle sleep (phone-heat friendly). A program that
+never calls `go` creates zero OS threads. Raise concurrency with
+`PFK_GO_POOL_SIZE` (capped at `min(8, nproc)`) when you can tolerate the
+extra heat, and tune `PFK_GO_IDLE_SLEEP` (default 10 ms, set 0 to
+disable) for idle behaviour.
 
 ## Minimal, safe program
 

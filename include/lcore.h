@@ -250,11 +250,13 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name);
 int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc);
 int lua_call (lua_State *L, int nargs, int nresults);
 
-/* Goroutine spawn helper (lvm.c): run fcl with args already staged in
- * the C-call staging region.  Jobs are enqueued on a shared worker
- * pool (default 2 OS threads; configurable via PFK_GO_POOL_SIZE,
- * capped by sysconf(_SC_NPROCESSORS_ONLN)).  Returns a handle id
- * (>=0) on success, or -1 on failure. */
+/* Goroutine spawn helper (lvm.c): enqueue `fcl` + args (already staged
+ * in the C-call staging region) on the shared M:N worker pool.  The
+ * pool is created lazily on the first spawn — a program that never
+ * calls `go` creates zero OS threads.  Pool size is PFK_GO_POOL_SIZE
+ * (default 1 for phone/heat safety, capped at min(8, nproc)); idle
+ * workers sleep PFK_GO_IDLE_SLEEP ms between jobs.  Returns a job
+ * handle id (>=0) on success, or -1 if the queue is full. */
 int pfk_go_spawn(lua_State *L, T_Closure *fcl, int nargs);
 
 /* Signal all live goroutines to stop, drain the pool, join workers,

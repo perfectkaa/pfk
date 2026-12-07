@@ -1,13 +1,18 @@
 /* lmain.c — PFK command-line interpreter.
  *
  *  Usage:
- *    pfk              interactive REPL
- *    pfk file.lua ... run script files
- *    pfk -e "code"   evaluate code snippets
- *    pfk --version   print version and exit
+ *    pfk                   interactive REPL
+ *    pfk script.pfk ...    run PFK script file(s) in order
+ *    pfk -e "code"         evaluate an inline snippet
+ *    pfk -                 read a script from stdin
+ *    pfk --version / -v    print version and exit
  *
- *  Standard libraries are registered automatically when the state
- *  is created.  The REPL supports multi-line blocks (function definitions,
+ *  All standard libraries (including the PFK 2.0 additive modules
+ *  coro/web/ai) are registered automatically when the state is
+ *  created, so they are available in both the REPL and the
+ *  file/snippet execution paths.
+ *
+ *  The REPL supports multi-line blocks (function definitions,
  *  if/for/while) by accumulating input until the chunk compiles.
  */
 #include "lua.h"
@@ -31,6 +36,8 @@ extern void luaopen_coro2(lua_State *L);
 extern void luaopen_web(lua_State *L);
 extern void luaopen_ai(lua_State *L);
 
+/* Register every standard-library module on the state.  Called from
+ * main() before any execution path (REPL / file / -e / stdin). */
 static void load_stdlibs(lua_State *L) {
   luaopen_base(L);
   luaopen_string(L);
@@ -41,16 +48,16 @@ static void load_stdlibs(lua_State *L) {
   luaopen_coroutine(L);
   luaopen_utf8(L);
   luaopen_debug(L);
-  /* PFK 2.0 additive modules */
+  /* PFK 2.0 additive modules: M:N goroutine pool, HTTP server, AI kernels */
   luaopen_coro2(L);
   luaopen_web(L);
   luaopen_ai(L);
 }
 
-/* Execute a chunk: compile, then pcall it.  After pcall the VM has
- * published any results into [PFK_CSTAGE .. PFK_CSTAGE+nret).  For a
- * normal script we want zero public results, so we pass nresults=0 and
- * simply drop the frame. */
+/* Compile + pcall a chunk.  After pcall the VM has published any
+ * results into [PFK_CSTAGE .. PFK_CSTAGE+nret).  A normal script
+ * wants zero public results, so we pass nresults=0 and simply drop
+ * the frame; `print` and friends do their own output. */
 static int dostring(lua_State *L, const char *src, size_t len, const char *name) {
   int status = compile_push(L, src, len, name);
   if (status)
@@ -60,6 +67,9 @@ static int dostring(lua_State *L, const char *src, size_t len, const char *name)
   return 0;
 }
 
+/* Print the values currently on the stack (used by the REPL to echo
+ * the result of a completed chunk).  Values are tab-separated for
+ * multiple results, matching Lua REPL conventions. */
 static void print_results(lua_State *L) {
   int n = lua_gettop(L);
   if (n == 0) return;
@@ -86,24 +96,28 @@ static void print_results(lua_State *L) {
   lua_settop(L, 0);
 }
 
-/* ---------------- interactive REPL ---------------- */
+/* ---------------- interactive REPL ----------------
+ * Accumulates lines until the pending chunk compiles, so multi-line
+ * blocks (function ... end, if ... end, while ... end) work in the
+ * prompt.  Compiles are attempted on every line; only "unfinished
+ * chunk"-style errors keep the prompt in continuation mode. */
 static int repl(lua_State *L) {
   char *line = NULL;
-  size_t cap = 0;
   int incomplete = 0;
   int rc = 0;
 
   fputs("PFK (" PFK_VERSION ") — interactive REPL. Type 'quit' to exit.\n", stdout);
 
   for (;;) {
+    char *inp = NULL;
+    size_t len;
     fputs(incomplete ? "... " : "> ", stdout);
     fflush(stdout);
 
-    size_t len;
-    char *inp = NULL;
     ssize_t r = getline(&inp, &len, stdin);
     if (r < 0) {
-      if (line && *line) { /* flush pending incomplete chunk */
+      /* EOF: flush any pending incomplete chunk, then exit. */
+      if (line && *line) {
         int st = dostring(L, line, strlen(line), "=stdin");
         if (st) {
           fprintf(stderr, "pfk: %s\n", lua_tostring(L, -1));
@@ -117,12 +131,10 @@ static int repl(lua_State *L) {
     }
     if (r == 0) { free(inp); free(line); break; }
 
-    /* strip newline */
+    /* strip trailing newline */
     while (r > 0 && (inp[r-1] == '\n' || inp[r-1] == '\r')) inp[--r] = 0;
 
-    if (r == 0 && !incomplete) { free(inp); continue; }
-
-    /* accumulate into `line` */
+    /* accumulate into `line` (space-separated, like Lua's REPL) */
     size_t oldlen = line ? strlen(line) : 0;
     line = (char*)realloc(line, oldlen + r + 2);
     if (!line) { free(inp); rc = 1; break; }
@@ -140,6 +152,8 @@ static int repl(lua_State *L) {
     } else {
       const char *err = lua_tostring(L, -1);
       lua_pop(L, 1);
+      /* Only "unfinished/expected/missing/incomplete"-style errors keep
+       * the REPL in continuation mode; everything else is a hard error. */
       if (err && (strstr(err, "unfinished") || strstr(err, "expected") ||
                   strstr(err, "missing") || strstr(err, "incomplete"))) {
         incomplete = 1;
@@ -183,12 +197,10 @@ static int run_script(lua_State *L, const char *filename) {
   return 0;
 }
 
+/* -e "code": compile + run the snippet; any output comes from the
+ * snippet's own print calls.  (A future revision can publish the
+ * snippet's final expressions like the REPL does.) */
 static int run_snippet(lua_State *L, const char *code) {
-  /* -e is the REPL-like path: publish the script's results and let
-   * print_results() display them.  dostring() currently returns 0
-   * results to lua_pcall, so we call it with a small nresults via a
-   * helper below.  For now, just run the snippet and let its own
-   * `print` calls do the work; no extra result publishing. */
   int status = dostring(L, code, strlen(code), "=stdin");
   if (status != 0) {
     fprintf(stderr, "pfk: %s\n", lua_tostring(L, -1));
@@ -198,7 +210,17 @@ static int run_snippet(lua_State *L, const char *code) {
   return 0;
 }
 
-/* ---------------- main ---------------- */
+/* ---------------- main ----------------
+ *
+ * Argument grammar:
+ *   pfk                       -> REPL
+ *   pfk file.pfk [more ...]   -> run each file in order
+ *   pfk -e "code"             -> run snippet
+ *   pfk -                     -> read whole script from stdin
+ *   pfk --version / -v        -> print version, exit
+ *
+ * Files and -e can be mixed; the REPL only starts when NO execution
+ * path was requested. */
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   if (!L) { fprintf(stderr, "pfk: not enough memory\n"); return 1; }
@@ -212,11 +234,21 @@ int main(int argc, char **argv) {
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "-") == 0) {
+      /* Read the whole script from stdin into a buffer, then run it.
+       * 1 MiB is plenty for any realistic script; larger files should
+       * be passed as file arguments instead. */
       char *buf = (char*)malloc(1u << 20);
       if (!buf) { lua_close(L); return 1; }
       size_t got = fread(buf, 1, 1u << 20, stdin);
       buf[got] = 0;
-      status |= run_script(L, "=stdin");
+      /* Re-route the buffer through run_script's compile+pcall path
+       * using a pseudo-filename so error messages are readable. */
+      int st = dostring(L, buf, got, "=stdin");
+      if (st) {
+        fprintf(stderr, "=stdin: %s\n", lua_tostring(L, -1) ? lua_tostring(L, -1) : "error");
+        lua_pop(L, 1);
+        status = 1;
+      }
       free(buf);
       have_files = 1;
     } else if (strcmp(argv[i], "-e") == 0) {
@@ -237,6 +269,9 @@ int main(int argc, char **argv) {
   if (!have_files)
     status = repl(L);
 
+  /* lua_close() drains the goroutine pool (pfk_go_shutdown inside)
+   * before freeing the shared state, so no worker can touch freed
+   * memory. */
   lua_close(L);
   return status;
 }

@@ -10,6 +10,7 @@ __pycache__/
 
 # Session / agent artifacts
 .agent-session.json
+.agent-queue.json
 
 # OS / editor noise
 .DS_Store
@@ -18,11 +19,13 @@ __pycache__/
 # Progress log (generated each session)
 PROGRESS.md
 
-# One-shot helper scripts
-untrack_progress.sh
+# Scratch dir (helper scripts during dev)
+tmp/
 
 # Ad-hoc debug/probe test scratch files (not part of the `make test` suite)
 tests/_*.pfk
+tests/_*.c
+tests/opcheck.c
 tests/__pycache__/
 
 # Ad-hoc debug/probe output files at repo root

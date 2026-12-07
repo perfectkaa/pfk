@@ -212,18 +212,22 @@ int lua_call(lua_State *L, int nargs, int nresults) {
  *
  * HEAT-FRIENDLY DESIGN (phones / Termux):
  *   - A single shared pool of N OS threads (N = PFK_GO_POOL_SIZE,
- *     default 1 on phones; capped by sysconf(_SC_NPROCESSORS_ONLN)) is created
- *     lazily on the first spawn and re-used for every `go` and for
- *     every web request.
+ *     default 1; capped at min(8, nproc)) is created lazily on the
+ *     first spawn and re-used for every `go` and for every web
+ *     request.  A program that never spawns a goroutine creates
+ *     ZERO OS threads.
  *   - Each worker re-uses one lua_State + one stack across many jobs
  *     (no per-spawn calloc churn).
- *   - Jobs go on a FIFO ring; workers block on a condvar when idle.
+ *   - Jobs go on a FIFO ring; workers block on a condvar when idle,
+ *     then sleep PFK_GO_IDLE_SLEEP ms (default 10) before re-blocking
+ *     so idle workers don't spin and heat the SoC.
  *   - pfk_go_shutdown() closes the queue, joins the workers, and frees
- *     the worker stacks.
+ *     the worker stacks (called from lua_close before shared state is
+ *     freed).
  *
- *   Result: a program that spawns 1000 goroutines now creates ~2 OS
- *   threads total instead of 1000, dramatically reducing heat, memory
- *   pressure, and syscall overhead on phones.
+ *   Result: a program that spawns 1000 goroutines now creates ~1 OS
+ *   thread (default) instead of 1000, dramatically reducing heat,
+ *   memory pressure, and syscall overhead on phones.
  * ------------------------------------------------------------------------ */
 #define PFK_GO_QUEUE_SIZE 4096
 typedef struct {

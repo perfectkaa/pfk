@@ -1,11 +1,21 @@
 /* lcompile.c — recursive-descent PFK source -> bytecode compiler.
  *
  * Register allocation model (matches the VM in lvm.c):
- *   - Locals of a function live in registers starting at R(0).
- *   - The chunk itself is a function; its locals occupy low registers.
- *   - Each scope owns a contiguous register window [scope_base, ...).
- *   - A fresh temporary register is allocated per expression and freed
- *     when the enclosing scope closes.
+ *   - The top-level chunk runs with reg_base = PFK_CSTAGE (see
+ *     include/lcore.h) so its persistent locals live at
+ *     [PFK_CSTAGE .. PFK_CSTAGE+n) and can never collide with the
+ *     C-call staging region [0 .. top).
+ *   - Persistent local slots are allocated sequentially from a
+ *     monotonic pool; each scope owns a contiguous window of that
+ *     region.  Scopes never reclaim registers — reclaiming a live
+ *     local's register is exactly what caused the historical
+ *     "clobbered local" bugs.
+ *   - Temporaries (expression results, call args/results) are drawn
+ *     from the SAME monotonic pool (c->freereg) and are recycled at
+ *     every top-level statement boundary by recycle_temps(), which
+ *     resets the high-water to just past the live local region.  This
+ *     keeps register numbers bounded without ever aliasing a live
+ *     local.
  *
  * Operand conventions (32-bit words, see include/lcore.h):
  *   ABC  : op | A<<8 | B<<16 | C<<25          (B,C are 9-bit unsigned)
@@ -15,12 +25,14 @@
  *   OP_GETG    : ABx(A=dst_reg, sBx=const_index)
  *   OP_SETG    : ABC(A=const_index, B=0, C=src_reg)   [VM reads k[sBx] & c]
  *   OP_LOADK   : ABx(A=dst_reg, sBx=const_index)
- *   OP_JMP/IF  : ABx(A=reg, sBx=target)      where target = current_idx+1
- *   OP_IFEQ    : ABC(A=reg1,B=reg2,sC=offset) where sC = target - idx - 1
+ *   OP_JMP/IF  : ABx(A=reg, sBx=ABSOLUTE target)
+ *   OP_IFEQ    : ABC(A=reg1,B=reg2,sC=ABSOLUTE target)
  *
- *  NOTE: sBx / sC sign-extension is done in lvm.c; the compiler stores
- *  absolute target indices (non-negative) which the VM turns into a
- *  relative offset.
+ *  NOTE: branch targets are stored as ABSOLUTE instruction indices.
+ *  The VM sign-extends sBx / sC (lvm.c) to interpret them; the
+ *  compiler clamps targets into the representable range (14-bit for
+ *  sBx, 9-bit two's-complement for sC) so out-of-range branches
+ *  degrade to a forward jump to 0 rather than mis-branching.
  */
 #include "lcore.h"
 #include "llex.h"
@@ -55,28 +67,15 @@ static void cg_emit(CodeGen *cg, Bytecode inst) {
   cg->data[cg->size++] = inst;
 }
 
-/* Emit an ABx-form JMP/IF with sBx = target_index - current_position.
- * The compiler stores sBx as a *relative forward/backward* offset that
- * the VM's signext_sbx() will interpret.  Because the VM does
- *   pc = code + signext_sbx(sBx)
- * and at the moment of a JMP the PC has *already* been advanced to
- * (inst+1), the value we must store is  (target - (inst_idx + 1)).
- * For forward targets target > idx+1 so the value is positive and fits
- * in 14-bit unsigned; for backward loops it is negative and we store it
- * in 14-bit two's complement (signext_sbx restores it). */
+/* Emit an ABx-form JMP/IF with sBx = 0 as a placeholder; the real
+ * ABSOLUTE target index is patched in later by cg_patch_rel() once the
+ * branch site is known.  The VM computes pc = code + signext_sbx(sBx),
+ * so the patched value must be the absolute instruction index of the
+ * target (clamped to the 14-bit range). */
 static int cg_emit_rel(CodeGen *cg, int opc, int a) {
   cg_emit(cg, MAKE_ABx(opc, a, 0));   /* placeholder, sBx patched later */
   return cg->size - 1;
 }
-/*
- * The VM computes branch targets as ABSOLUTE instruction indices:
- *   pc = code + signext_sbx(sBx)   (JMP/IF/FORLOOP, sBx = 14-bit target)
- *   pc = code + signext_sc(sC)     (IFEQ, sC = 9-bit target, -256..255)
- * so the compiler must store the *absolute* target index, not a relative
- * offset.  (Earlier revisions stored `target-(idx+1)` which the VM then
- * mis-read as an absolute near-zero index, turning every backward branch
- * into an infinite loop.)
- */
 static void cg_patch_rel(CodeGen *cg, int idx, int target) {
   int t = target;
   if (t < 0) t = 0;
@@ -160,32 +159,47 @@ static int match_op(Compiler *c, int op) { Token t = peek(c); if (t.kind==T_OP &
 static int match(Compiler *c, TokKind kind) { Token t = peek(c); if (t.kind==kind){advance(c);return 1;} return 0; }
 
 /* ---- PFK universal mode (optional syntax aliases on the Lua core) ----
- * `let x = e`   : alias of `local x = e` (Rust/JS style).
- * `fn f(a,b)`:  alias of `function f(a,b) ... end` (Rust style).
- * `match e { a => b, _ => c }` : Rust-style value dispatch that lowers
- *   to nested `if/else` comparisons (no new VM opcodes needed).
- * Python-style colons: after `if e` / `while e`, a `:` (instead of
- * `then`/`do`) opens the block; `end` still closes it.
- * `goroutine f(args)` / `chan.new()` : Go-style sugar.  `goroutine`
- * lowers to OP_GOSPAWN; `chan.new()` lowers to coro.chan.new() (lcoro2
- * ring queue + send/recv/close).  Pool stays PFK_GO_POOL_SIZE=1 by
- * default (lazy, phone-heat friendly, max 8 threads).
- * None of these change the existing Lua keyword path, so test.pfk,
- * test_go, test_ai and test_fast keep their exact behaviour. -------- */
+ * These sugar forms layer on top of the existing Lua keyword path; the
+ * Lua path is untouched so the asserted test suite keeps working.
+ *
+ *   `let x = e`         alias of `local x = e` (Rust/JS style)
+ *   `fn f(a, b) .. end` alias of `function f(a, b) .. end` (Rust style).
+ *                        LIMITATION: `fn` lowers to a GLOBAL name
+ *                        (OP_CLOSURE + OP_SETG) because the shared
+ *                        chunk-prototype closure model cannot yet
+ *                        represent local closures.  Keep `fn` at the
+ *                        END of a chunk - its inline `return` would
+ *                        otherwise terminate the whole chunk.
+ *   `match e { a => stmt, b => stmt }`
+ *                        Rust-style value dispatch, lowered to a
+ *                        nested if/else-eq chain (no new VM opcodes).
+ *   Python colons:       `if e:` / `while e:` open a block the way
+ *                        `then` / `do` do; `end` still closes it.
+ *   `goroutine f(..)`    Go-style sugar for OP_GOSPAWN (same path as
+ *                        the global `go` keyword).
+ *   `chan.new()`        Go-style sugar for `coro.chan.new()` (lcoro2
+ *                        ring queue + send/recv/close).  The worker
+ *                        pool is created lazily, defaults to 1 OS
+ *                        thread (phone-heat safe), capped at 8 via
+ *                        PFK_GO_POOL_SIZE.  Thread-safety rules are in
+ *                        docs/SYNTAX.md -> "Goroutine / channel
+ *                        pattern".  ------------------------------------------------ */
 static int accept_colon_or_then(Compiler *c);
 static int accept_colon_or_do(Compiler *c);
 
 static int local_hi(Compiler *c);
 
-/* Fresh TEMPORARY register.  Temporaries and callees live in a disjoint
- * pool strictly ABOVE every local slot: fresh_reg() allocates from
- * max(freereg, local_hi), so an in-flight temp can never reuse a live
- * local's register.  This is what keeps `local x = 5; print(x)` correct:
- * the callee/arg temporaries of print never touch R(x). */
-/* Fresh TEMPORARY register.  Temporaries and C-call result/callee slots
- * live strictly ABOVE the persistent local region [0 .. nlocals).  This is
- * what makes `local x = 5; print(x)` correct: a C callee's result written
- * back into its low register can never land in a live local's slot. */
+/* Fresh TEMPORARY register.
+ *
+ * Temps are allocated from the SAME monotonically-increasing pool as
+ * persistent locals (c->freereg).  Locals reserve a slot by bumping
+ * freereg, so any later temp is guaranteed to land above every live
+ * local AND above every earlier temp.  There is no separate "local
+ * region" floor to respect: nlocals is just a count now.
+ *
+ * This is what makes `local x = 5; print(x)` correct: a C callee's
+ * result written back into its low register can never land in x's
+ * slot, because x's slot was reserved earlier in the same pool. */
 static int fresh_reg(Compiler *c) {
   /* Temp registers are allocated from the SAME monotonically-increasing
    * pool as persistent locals (c->freereg).  Locals reserve their slot by
@@ -199,13 +213,9 @@ static int fresh_reg(Compiler *c) {
   return r;
 }
 
-/* Persistent local region size = number of local slots so far.  The top
- * scope owns the persistent window; locals are allocated sequentially in
- * [0 .. nlocals). */
-static int local_hi(Compiler *c) {
-  (void)c;
-  return 0; /* kept for interface; fresh_reg no longer depends on it */
-}
+/* No-op kept for interface compatibility: fresh_reg() no longer depends
+ * on a separate local-region high-water mark. */
+static int local_hi(Compiler *c) { (void)c; return 0; }
 
 /* Persistent local slots are allocated sequentially into the top scope's
  * vars[] and occupy registers [0 .. nlocals).  A scope owns a contiguous
@@ -716,18 +726,18 @@ static ExprResult parse_table(Compiler *c) {
 }
 
 /* Recycle the temp pool back to just past the persistent local region.
- * Called at every top-level statement boundary in parse_block: once a
- * statement finishes, every temp register it allocated is dead, so the
- * pool can be reclaimed.  This keeps c->freereg from climbing without
- * bound (which previously pushed register numbers high and interacted
- * with the C-call staging / copy-back to clobber live locals). */
+ *
+ * Called at the start of every top-level statement in parse_block: once
+ * the previous statement finishes, every temp register it allocated is
+ * dead, so the high-water can be reclaimed.  This keeps c->freereg from
+ * climbing without bound (which previously pushed register numbers into
+ * the C-call staging area and clobbered live locals via the copy-back).
+ *
+ * NOTE: this reset only reclaims TEMP registers.  Persistent local
+ * slots (below the recycle floor) are never touched, so a local declared
+ * inside a loop body keeps its register across iterations. */
 static void recycle_temps(Compiler *c) {
-  /* Reclaim the whole temp pool: temps only live within a single
-   * statement, so at a statement boundary everything at and above the
-   * persistent local region is free.  Reset the high-water to the next
-   * free register just past the live locals. */
   c->freereg = c->nlocals + 1;
-  (void)getenv;
 }
 
 /* Universal-mode helpers (see the comment above the declarations). */
@@ -986,26 +996,14 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
        * a later temp can never be allocated into a live local slot
        * (which is exactly what previously clobbered `local x`). */
       for (int i = 0; i < nvars; i++) {
-        /* A local is a PERSISTENT register: claim it straight from the SAME
-         * register pool as temporaries (c->freereg) and reserve it from
-         * further allocation (freereg only moves upward, never reuses a
-         * live local).  This is critical: the previous code used a
-         * separate `nlocals` counter that shared register space with the
-         * temp pool, so a new local's slot could collide with a temp
-         * register still live from a prior expression (e.g.
-         * `c = 3 < 10` left its FRESH temps at high regs, and a later
-         * `local d` claimed a slot that aliased one of them -> clobbered
-         * -> nil).  Claiming the local from freereg guarantees no local
-         * ever lands on a live temp and no temp ever lands on a live
-         * local: both draw from one monotonically-increasing pool. */
         /* A local is a PERSISTENT slot in the compact [0..nlocals) region:
-         * it claims the next slot by count.  Crucially, the TEMP pool
-         * (c->freereg) is the high-water of registers ever used and must
-         * stay strictly above every live local slot.  We therefore also
-         * bump freereg past the new local so temps never alias it.  The
-         * temp pool is RECYCLED at the end of each statement (see the
-         * end-of-statement hook in parse_block) so it does not climb
-         * without bound and drift past a later compact local slot. */
+         * claim the next slot by count, then bump the temp high-water
+         * (c->freereg) past it so no later temp can alias the local.
+         * Because temps and locals share one monotonically-increasing
+         * pool, this guarantees "no local lands on a live temp and no
+         * temp lands on a live local".  The temp pool is recycled at
+         * each statement boundary (recycle_temps) so it never climbs
+         * without bound. */
         int lr = c->nlocals++;
         if (c->freereg < lr + 1) c->freereg = lr + 1;
         if (getenv("PFK_TRACE_LOCAL"))
