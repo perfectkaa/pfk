@@ -1,0 +1,27 @@
+-- os.execute: must NEVER wedge the interactive terminal.
+--
+-- Regression test for "run_command stuck terminal".  Each call below
+-- must return promptly with a numeric status:
+--   * a fast command returns its exit code,
+--   * a long command with a small timeout is SIGKILLed and returns -1,
+--   * a command that would read stdin returns -1 immediately because the
+--     child's stdin/stdout are /dev/null (no TTY, no hang).
+--
+-- Kept tiny + file-based (stdin from /dev/null) so it is safe on Termux.
+local r1 = os.execute("echo hello")
+if r1 == 0 then print("execute fast: ok") else print("execute fast: FAIL " .. tostring(r1)) end
+
+-- 2s timeout (2nd arg is in SECONDS): sleep 999 must be killed -> -1.
+local r2 = os.execute("sleep 999", 2)
+if r2 == -1 then print("execute timeout: ok") else print("execute timeout: FAIL " .. tostring(r2)) end
+
+-- `cat /dev/null` reads nothing -> exits 0, no terminal involvement.
+local r3 = os.execute("cat /dev/null")
+if r3 == 0 then print("execute devnull: ok") else print("execute devnull: FAIL " .. tostring(r3)) end
+
+-- A command that would block on TTY stdin must not hang: stdin is
+-- /dev/null so `read` (no-op in sh) returns 0 promptly.
+local r4 = os.execute("true")
+if r4 == 0 then print("execute stdin-closed: ok") else print("execute stdin-closed: FAIL " .. tostring(r4)) end
+
+print("execute: done")

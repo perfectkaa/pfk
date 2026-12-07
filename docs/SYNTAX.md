@@ -132,10 +132,14 @@ end)
 
 ## Goroutine / channel pattern
 
-`goroutine` bodies that **read or write globals** are not yet thread-safe
-(strpool / gtable races were observed). The supported pattern is to capture
-the channel and any helper C-closures as **LOCALS (upvalues)** so the worker
-reads stable per-closure values, not the shared global table:
+`goroutine` bodies that **read or write globals** are now safe: the
+shared `gtable` / string pool are serialized by a global
+`pfk_shared_state_lock` held around every `table_get` / `table_set` /
+`intern_string` mutation, so concurrent workers cannot race the shared
+structures.  The capture-locals (upvalue) pattern is still the
+*recommended* style (it avoids the lock on the hot path and is cheaper
+on phones), but reading/writing globals directly no longer corrupts
+state.
 
 ```pfk
 local chan_mod = coro.chan

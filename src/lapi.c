@@ -16,7 +16,7 @@ void lua_settop(lua_State *L, int n) {
   if (n >= 0) {
     int cur = top(L);
     while (top(L) < n) {
-      /* ensure capacity */
+      /* ensure capacity for slot top()+1 (the one we are about to write). */
       if (top(L) + 1 >= L->thread.stacksize) {
         L->thread.stacksize *= 2;
         L->thread.stack = (TValue *)realloc(L->thread.stack,

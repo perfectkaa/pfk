@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <pthread.h>
 
 #ifndef LUA_VERSION
 #define LUA_VERSION "PFK 1.0"
@@ -238,6 +239,11 @@ StkId index2adr(lua_State *L, int index);
 void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result);
 void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val);
 int  table_len(lua_State *L, const TValue *v);
+
+/* Global shared-state mutex.  Protects the shared gtable/strpool that all
+ * goroutine workers mutate concurrently (table grow via realloc + strpool
+ * chaining).  Held around table_set + intern_string in lstate.c. */
+extern pthread_mutex_t pfk_shared_state_lock;
 
 /* string helpers */
 T_String *intern_string(lua_State *L, const char *s, unsigned int len);

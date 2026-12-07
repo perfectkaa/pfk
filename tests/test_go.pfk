@@ -4,12 +4,15 @@
 -- channel used to signal completion back to the main thread.  Kept tiny
 -- to avoid heat/OOM on Termux.
 --
--- KNOWN LIMITATION (thread-safety): goroutines that READ OR WRITE
--- GLOBALS on the shared state are not yet safe (strpool/gtable races
--- were observed).  The supported pattern is to CAPTURE the channel and
--- helper C-closures as LOCALS (upvalues) so the worker reads stable
--- per-closure values, not the shared global table.  This test follows
--- that pattern.  See docs/USAGE.md -> "Known limitations".
+-- THREAD SAFETY: goroutines may now read/write the shared global table;
+-- the shared gtable/string pool are serialized by a global
+-- `pfk_shared_state_lock` (held in table_get/table_set/intern_string),
+-- so a worker writing a global no longer races the main thread.  This
+-- test still CAPTURES the channel and helper C-closures as LOCALS
+-- (upvalues) because that is the fastest pattern (no lock on the hot
+-- path); it is the *recommended* style, not a correctness requirement.
+-- See docs/USAGE.md -> "Known limitations" and docs/SYNTAX.md ->
+-- "Goroutine / channel pattern".
 local chan_mod = coro.chan
 local done = chan_mod.new()
 local send_fn = chan_mod.send

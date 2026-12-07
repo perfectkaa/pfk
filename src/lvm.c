@@ -125,8 +125,18 @@ static int do_call(lua_State *L, T_Closure *fcl, int reg_base, int a, int narg, 
     if (nres > 0) {
       int copyn = cr;
       if (copyn > nres) copyn = nres;
+      /*
+       * Copy results back into [call_base .. call_base+nres) using a
+       * REVERSE-ordered loop.  The C-callee staging slots [0..copyn)
+       * overlap the source slots that still hold the args we passed
+       * (call_base+1 .. call_base+narg); a forward copy would
+       * overwrite slot i before it is read when i < narg.  The reverse
+       * loop reads the highest index first, so source values are read
+       * before they are clobbered.  (Top-level lua_pcall does the same
+       * trick.)
+       */
       if (cr > 0) {
-        for (int i = 0; i < copyn; i++)
+        for (int i = copyn - 1; i >= 0; i--)
           L->thread.stack[call_base + i] = L->thread.stack[i];
       } else {
         for (int i = 0; i < nres; i++)
@@ -181,7 +191,8 @@ int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc) {
     int nret2 = cr;
     if (nresults > 0 && nresults < nret2) nret2 = nresults;
     if (nret2 > 0) {
-      for (int i = 0; i < nret2; i++)
+      /* Reverse-order copy: base+1 .. base+narg may overlap [0..nret2). */
+      for (int i = nret2 - 1; i >= 0; i--)
         L->thread.stack[base + i] = L->thread.stack[i];
       for (int i = nret2; i < nresults; i++)
         setnilvalue(&L->thread.stack[base + i]);
@@ -257,6 +268,13 @@ static Worker *g_workers = NULL;
 static int g_nworkers = 0;
 static int g_pool_ready = 0;
 volatile int go_shutdown = 0;
+
+/* Global lock protecting the shared gtable/strpool that every goroutine
+ * worker mutates concurrently (table grow via realloc + strpool chaining).
+ * Declared in lcore.h; held around table_set/intern_string in lstate.c.
+ * Static init (PTHREAD_MUTEX_INITIALIZER) so it is usable before any
+ * pool init. */
+pthread_mutex_t pfk_shared_state_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int pool_size(void) {
   /* Phone-friendly: default 1 worker (minimum heat on Termux).

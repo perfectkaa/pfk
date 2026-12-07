@@ -39,6 +39,14 @@ static T_Table *new_table(int nasize, int nhsize) {
 }
 
 T_String *intern_string(lua_State *L, const char *s, unsigned int len) {
+  /*
+   * All goroutine workers share the parent state's strpool.  Mutating the
+   * chained bucket list (ns->next = head) is racy when two workers
+   * intern the same/new string concurrently.  Serialize on the global
+   * shared-state lock (a no-op in single-threaded main, but protects the
+   * shared pool under the M:N pool).
+   */
+  pthread_mutex_lock(&pfk_shared_state_lock);
   unsigned int h = 2166136261u;
   for (unsigned int i = 0; i < len; i++) {
     h ^= (unsigned char)s[i];
@@ -46,8 +54,10 @@ T_String *intern_string(lua_State *L, const char *s, unsigned int len) {
   }
   int bucket = (int)(h & ((unsigned int)(L->strpoolsize - 1)));
   for (T_String *cur = L->strpool[bucket]; cur; cur = cur->next) {
-    if (cur->len == len && memcmp(cur->data, s, len) == 0)
+    if (cur->len == len && memcmp(cur->data, s, len) == 0) {
+      pthread_mutex_unlock(&pfk_shared_state_lock);
       return cur;
+    }
   }
   T_String *ns = (T_String *)malloc(sizeof(T_String) + len + 1);
   memcpy(ns->data, s, len);
@@ -56,6 +66,7 @@ T_String *intern_string(lua_State *L, const char *s, unsigned int len) {
   ns->hash = h;
   ns->next = L->strpool[bucket];
   L->strpool[bucket] = ns;
+  pthread_mutex_unlock(&pfk_shared_state_lock);
   return ns;
 }
 
@@ -78,9 +89,15 @@ int values_equal(const TValue *a, const TValue *b) {
 void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result) {
   setnilvalue(result);
   if (!t || key->tag == LUA_TNIL) return;
+  /*
+   * Hold the shared-state lock while reading: a concurrent worker may be
+   * growing the hash (realloc) — reading hash/nhsize mid-grow is unsafe.
+   * Single-threaded use pays no contention (the lock is uncontended).
+   */
+  pthread_mutex_lock(&pfk_shared_state_lock);
   if (key->tag == LUA_TNUMBER) {
     int n = (int)key->u.n;
-    if (n >= 1 && n <= t->nasize) { *result = t->array[n - 1]; return; }
+    if (n >= 1 && n <= t->nasize) { *result = t->array[n - 1]; pthread_mutex_unlock(&pfk_shared_state_lock); return; }
   }
   /* hash part */
   int h;
@@ -100,14 +117,22 @@ void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result) {
    * 0..nhsize.  Small tables, tiny constant cost. */
   for (int i = 0; i < t->nhsize; i++) {
     T_Node *n = &t->hash[i];
-    if (values_equal(&n->key, key)) { *result = n->val; return; }
+    if (values_equal(&n->key, key)) { *result = n->val; pthread_mutex_unlock(&pfk_shared_state_lock); return; }
   }
   setnilvalue(result);
+  pthread_mutex_unlock(&pfk_shared_state_lock);
 }
 
 /* table set: t[key] = val */
 void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
   if (!t || key->tag == LUA_TNIL) return;
+  /*
+   * All goroutine workers share the parent's gtable.  Growing the array
+   * (realloc) or the hash (realloc + rehash) is racy under concurrent
+   * writes from different workers.  Serialize every mutation on the
+   * global shared-state lock.
+   */
+  pthread_mutex_lock(&pfk_shared_state_lock);
   if (key->tag == LUA_TNUMBER) {
     int n = (int)key->u.n;
     if (n >= 1) {
@@ -120,6 +145,7 @@ void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
         t->nasize = ns;
       }
       t->array[n - 1] = *val;
+      pthread_mutex_unlock(&pfk_shared_state_lock);
       return;
     }
   }
@@ -145,11 +171,13 @@ void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
     T_Node *n = &t->hash[idx];
     if (values_equal(&n->key, key)) {
       n->val = *val;
+      pthread_mutex_unlock(&pfk_shared_state_lock);
       return;
     }
     if (n->key.tag == LUA_TNIL) {
       n->key = *key;
       n->val = *val;
+      pthread_mutex_unlock(&pfk_shared_state_lock);
       return;
     }
   }
@@ -198,6 +226,7 @@ void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
     t->hash[j].key = *key;
     t->hash[j].val = *val;
   }
+  pthread_mutex_unlock(&pfk_shared_state_lock);
 }
 
 /* table length */

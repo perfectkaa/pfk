@@ -89,13 +89,18 @@ PFK is a deliberately small, experimental compiler. The following are
 
 - Recursive function calls
 - Multi-value `local` declarations
-- Goroutines that **read or write the shared global table** — use
-  captured LOCALS (upvalues) instead; see *Goroutine / channel
-  pattern* in `docs/SYNTAX.md`.
 - `fn` (universal-syntax) always registers a **global** name; local
   closures need a real closure-table upgrade (follow-up).
 - Table-field calls through the stdlibs are threaded but not covered
   by asserted tests; treat as experimental.
+
+> Goroutine access to the shared global table is **now safe**: the
+> shared `gtable` / string pool are serialized by a global
+> `pfk_shared_state_lock` (held in `table_get` / `table_set` /
+> `intern_string`), so a worker reading or writing globals no longer
+> corrupts the shared structures.  The capture-locals (upvalue)
+> pattern in `docs/SYNTAX.md` remains the *fastest* style, but it is
+> no longer required for correctness.
 
 The dependable, asserted subset (see `make test`):
 

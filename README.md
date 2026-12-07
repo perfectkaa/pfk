@@ -57,9 +57,9 @@ PFK 2.0 is an experimental but self-contained compiler.
   `ai.softmax`, ...) on the same VM
 
 **Still hardening:** recursive functions, multi-value `local`
-declarations, local closures (the `fn` global-name limitation), and
-goroutine access to the shared global table. See `docs/USAGE.md` →
-*Known limitations*.
+declarations, local closures (the `fn` global-name limitation).
+Goroutine access to the shared global table is now safe (global shared-state
+lock); see `docs/USAGE.md` → *Known limitations*.
 
 ## Roadmap
 
@@ -69,7 +69,7 @@ goroutine access to the shared global table. See `docs/USAGE.md` →
 | 2 | Phone-friendly build + concurrency (M:N pool, chan) | ✅ done |
 | 3 | Universal syntax aliases + web/ai modules | ✅ done |
 | 4 | Real closure/upvalue table (local closures, nested fns) | ⏳ next |
-| 5 | Goroutine thread-safety: safe shared-global access | ⏳ planned |
+| 5 | Goroutine thread-safety: safe shared-global access | ✅ done (shared-state lock) |
 | 6 | Bytecode persistence / JIT experiments | 🔬 exploring |
 
 ## Building

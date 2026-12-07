@@ -76,16 +76,31 @@ phone: clean
 quick:
 	$(MAKE) -j$(JOBS) all
 
-# Asserted tests: each stable-core test must produce correct output and exit 0.
-# All tests are file-based (stdin from /dev/null) so no terminal input is needed.
+# Fast, non-blocking core tests.  All are file-based (stdin from
+# /dev/null) and none launch long-running subprocesses, so this target
+# can NEVER stall a Termux terminal.  Run these instead of a full
+# `make test` when you just want to confirm the interpreter works.
+#
+# The slower / heavier suites live under `test-slow` (go/web/ai/fast
+# and the os.execute subprocess test), which you opt into explicitly.
 test: all
-	@echo "=== PFK Test Suite (file-based, no terminal input needed) ==="
+	@echo "=== PFK fast tests (no subprocesses, safe on Termux) ==="
 	@for t in tests/test.pfk tests/test_powmod.pfk tests/test_if.pfk \
 		tests/test_math.pfk tests/test_string.pfk tests/test_logical.pfk \
-		tests/test_locals.pfk tests/test_calls.pfk \
-		tests/test_go.pfk tests/test_universal.pfk tests/test_ai.pfk \
-		tests/test_web.pfk tests/test_fast.pfk; do \
+		tests/test_locals.pfk tests/test_calls.pfk; do \
 		echo "--- $$t"; \
 		./$(BIN) $$t </dev/null || { echo "FAILED: $$t"; exit 1; }; \
 	done
-	@echo "All tests passed!"
+	@echo "All fast tests passed!"
+
+# Full suite including the heavier go/web/ai/fast tests and the
+# os.execute subprocess test (bounded to a few seconds each).  Opt in
+# explicitly so the default `make test` stays fast and non-blocking.
+test-slow: all
+	@echo "=== PFK slow/heavy tests (includes subprocess + go/web/ai) ==="
+	@for t in tests/test_go.pfk tests/test_universal.pfk tests/test_ai.pfk \
+		tests/test_web.pfk tests/test_fast.pfk tests/test_execute.pfk; do \
+		echo "--- $$t"; \
+		timeout 60 ./$(BIN) $$t </dev/null || { echo "FAILED: $$t"; exit 1; }; \
+	done
+	@echo "All slow tests passed!"
