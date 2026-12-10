@@ -32,6 +32,11 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <errno.h>
+#include <stdatomic.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 typedef struct WebRoute {
   char method[16];
@@ -40,13 +45,24 @@ typedef struct WebRoute {
   int used;
 } WebRoute;
 
+#define WEB_MAX_ROUTES 32
+
 typedef struct {
   int listenfd;
-  int running;
+  atomic_int running;   /* 1 while listening; cleared once by web.stop */
+  atomic_int refs;      /* owners: 1 for listen + 1 per active web.serve */
   int port;
-  WebRoute routes[32];
+  WebRoute routes[WEB_MAX_ROUTES];
   int nroutes;
 } WebServer;
+
+/* Drop one reference; the last owner closes the fd and frees the server. */
+static void server_release(WebServer *s) {
+  if (atomic_fetch_sub(&s->refs, 1) == 1) {
+    close(s->listenfd);
+    free(s);
+  }
+}
 
 static WebServer *g_server = NULL;
 
@@ -85,10 +101,22 @@ static int route_lookup(WebServer *s, const char *m, const char *p) {
 
 /* ---- web.listen ---------------------------------------------------- */
 static int web_listen(lua_State *L) {
-  int port = (int)L->thread.stack[0].u.n;
+  /* One server at a time: refuse a second listen instead of leaking the
+   * previous fd/struct (call web.stop first). */
+  if (g_server) return 0;
+  if (L->thread.top < 1 || L->thread.stack[0].tag != LUA_TNUMBER) return 0;
+  double pd = L->thread.stack[0].u.n;
+  if (!(pd >= 0 && pd <= 65535)) return 0;
+  int port = (int)pd;
   WebServer *s = (WebServer *)calloc(1, sizeof(WebServer));
+  if (!s) return 0;
   s->port = port;
-  s->listenfd = socket(AF_INET, SOCK_STREAM, 0);
+  int stype = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+  stype |= SOCK_CLOEXEC;
+#endif
+  s->listenfd = socket(AF_INET, stype, 0);
+  if (s->listenfd < 0) { free(s); return 0; }
   int opt = 1;
   setsockopt(s->listenfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
   struct sockaddr_in addr;
@@ -102,7 +130,8 @@ static int web_listen(lua_State *L) {
     free(s);
     return 0;
   }
-  s->running = 1;
+  atomic_init(&s->running, 1);
+  atomic_init(&s->refs, 1);
   g_server = s;
   TValue *slot = &L->thread.stack[0];
   setpvalue(slot, s);
@@ -111,12 +140,17 @@ static int web_listen(lua_State *L) {
 }
 
 static int web_stop(lua_State *L) {
+  if (L->thread.top < 1 || L->thread.stack[0].tag != LUA_TLIGHTUSERDATA)
+    return 0;
   WebServer *s = (WebServer *)L->thread.stack[0].u.ptr;
-  if (s && s->running) {
-    s->running = 0;
-    close(s->listenfd);
-    free(s);
-    if (g_server == s) g_server = NULL;
+  /* Compare BEFORE any free; a stale/foreign pointer is never touched. */
+  if (!s || s != g_server) return 0;
+  g_server = NULL;
+  if (atomic_exchange(&s->running, 0) == 1) {
+    /* Wake a blocked accept() in web.serve; the last reference holder
+     * (stop or serve) closes the fd and frees the struct. */
+    shutdown(s->listenfd, SHUT_RDWR);
+    server_release(s);
   }
   return 0;
 }
@@ -130,8 +164,8 @@ static int web_route(lua_State *L) {
   if (L->thread.stack[1].tag != LUA_TSTRING) return 0;
   if (L->thread.stack[2].tag != LUA_TFUNCTION) return 0;
 
-  WebRoute *r = &g_server->routes[g_server->nroutes];
-  if (g_server->nroutes < 32) g_server->nroutes++;
+  if (g_server->nroutes >= WEB_MAX_ROUTES) return 0;
+  WebRoute *r = &g_server->routes[g_server->nroutes++];
   T_String *ms = L->thread.stack[0].u.s;
   T_String *ps = L->thread.stack[1].u.s;
   snprintf(r->method, sizeof(r->method), "%.*s", (int)ms->len, ms->data);
@@ -153,6 +187,23 @@ typedef struct {
  * (pfk_go_run_on_worker), which falls back to inline execution when the
  * pool is not ready.  This keeps request handling heat-safe: at most the
  * pool's OS threads exist (default 1, max 8), never one thread per conn. */
+/* Send every byte, retrying partial sends and EINTR.  MSG_NOSIGNAL stops a
+ * peer that already hung up from raising SIGPIPE and killing the VM.
+ * Returns 0 on success, -1 on error. */
+static int send_all(int fd, const char *p, size_t len) {
+  while (len > 0) {
+    ssize_t k = send(fd, p, len, MSG_NOSIGNAL);
+    if (k < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (k == 0) return -1;
+    p += k;
+    len -= (size_t)k;
+  }
+  return 0;
+}
+
 static int handle_request(void *arg) {
   WorkerJob *w = (WorkerJob *)arg;
   int fd = w->clientfd;
@@ -176,8 +227,10 @@ static int handle_request(void *arg) {
   int hl = snprintf(hdr, sizeof(hdr),
     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
     strlen(body));
-  send(fd, hdr, (size_t)hl, 0);
-  send(fd, body, strlen(body), 0);
+  if (hl < 0) hl = 0;
+  if ((size_t)hl >= sizeof(hdr)) hl = (int)sizeof(hdr) - 1;
+  if (send_all(fd, hdr, (size_t)hl) == 0)
+    send_all(fd, body, strlen(body));
   close(fd);
   return 0;
 }
@@ -190,22 +243,35 @@ static int handle_request(void *arg) {
  * the calling thread, still without a new OS thread. */
 static int web_serve(lua_State *L) {
   (void)L;
-  if (!g_server) return 0;
-  while (g_server->running && !go_shutdown) {
+  /* Local copy + reference: web.stop (maybe from another goroutine) clears
+   * g_server, but our ref keeps `s` alive until we release it below. */
+  WebServer *s = g_server;
+  if (!s || !atomic_load(&s->running)) return 0;
+  atomic_fetch_add(&s->refs, 1);
+  int backoff_us = 1000;
+  while (atomic_load(&s->running) && !go_shutdown) {
     struct sockaddr_in cli;
     socklen_t clen = sizeof(cli);
-    int cfd = accept(g_server->listenfd, (struct sockaddr *)&cli, &clen);
+    int cfd = accept(s->listenfd, (struct sockaddr *)&cli, &clen);
     if (cfd < 0) {
-      if (g_server->running && !go_shutdown)
-        continue;
-      break;
+      int e = errno;
+      if (!atomic_load(&s->running) || go_shutdown) break;
+      if (e == EINTR || e == ECONNABORTED) continue;
+      if (e == EBADF || e == EINVAL || e == ENOTSOCK) break;
+      /* Persistent error (EMFILE/ENFILE/ENOBUFS/...): back off instead
+       * of busy-spinning at 100% CPU. */
+      usleep((useconds_t)backoff_us);
+      if (backoff_us < 100000) backoff_us *= 2;
+      continue;
     }
+    backoff_us = 1000;
     WorkerJob *w = (WorkerJob *)malloc(sizeof(WorkerJob));
     if (!w) { close(cfd); continue; }
     w->clientfd = cfd;
-    w->srv = g_server;
+    w->srv = s;
     pfk_go_run_on_worker(handle_request, w);
   }
+  server_release(s);
   return 0;
 }
 

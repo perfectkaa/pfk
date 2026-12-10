@@ -81,160 +81,195 @@ int values_equal(const TValue *a, const TValue *b) {
     case LUA_TTABLE: return a->u.tab == b->u.tab;
     case LUA_TFUNCTION: return a->u.cl == b->u.cl;
     case LUA_TLIGHTUSERDATA: return a->u.ptr == b->u.ptr;
+    case LUA_TUSERDATA:      return a->u.ptr == b->u.ptr;   /* T8 */
+    case LUA_TTHREAD:        return a->u.ptr == b->u.ptr;   /* T8 */
     default: return 0;
   }
 }
 
-/* table get: result = t[key] */
-void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result) {
-  setnilvalue(result);
-  if (!t || key->tag == LUA_TNIL) return;
-  /*
-   * Hold the shared-state lock while reading: a concurrent worker may be
-   * growing the hash (realloc) — reading hash/nhsize mid-grow is unsafe.
-   * Single-threaded use pays no contention (the lock is uncontended).
-   */
-  pthread_mutex_lock(&pfk_shared_state_lock);
-  if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n >= 1 && n <= t->nasize) { *result = t->array[n - 1]; pthread_mutex_unlock(&pfk_shared_state_lock); return; }
-  }
-  /* hash part */
-  int h;
-  if (key->tag == LUA_TSTRING)
-    h = (int)(key->u.s->hash % t->nhsize);
-  else if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n < 0) n = -n;
-    h = n % t->nhsize;
-  } else {
-    unsigned p = (unsigned)(uintptr_t)key->u.ptr;
-    h = (int)((p * 2654435761u) % t->nhsize);
-  }
-  (void)h;
-  /* Probe the whole hash array.  table_set() may store a key in a forward
-   * slot (when the natural slot was occupied), so a correct lookup must scan
-   * 0..nhsize.  Small tables, tiny constant cost. */
-  for (int i = 0; i < t->nhsize; i++) {
-    T_Node *n = &t->hash[i];
-    if (values_equal(&n->key, key)) { *result = n->val; pthread_mutex_unlock(&pfk_shared_state_lock); return; }
-  }
-  setnilvalue(result);
-  pthread_mutex_unlock(&pfk_shared_state_lock);
+/* ---- key canonicalisation helpers (T1/T2/T3) ---- */
+
+/* 1 if number key is NaN */
+static int key_is_nan(const TValue *k) {
+  return k->tag == LUA_TNUMBER && k->u.n != k->u.n;
 }
 
-/* table set: t[key] = val */
-void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
-  if (!t || key->tag == LUA_TNIL) return;
-  /*
-   * All goroutine workers share the parent's gtable.  Growing the array
-   * (realloc) or the hash (realloc + rehash) is racy under concurrent
-   * writes from different workers.  Serialize every mutation on the
-   * global shared-state lock.
-   */
-  pthread_mutex_lock(&pfk_shared_state_lock);
-  if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n >= 1) {
-      if (n > t->nasize) {
-        int ns = t->nasize ? t->nasize : 1;
-        while (ns < n) ns *= 2;
-        TValue *na = (TValue *)realloc(t->array, sizeof(TValue) * ns);
-        t->array = na;
-        for (int i = t->nasize; i < ns; i++) setnilvalue(&t->array[i]);
-        t->nasize = ns;
+/* If key is an integral number in [1, INT_MAX] return it, else 0. */
+static int key_array_index(const TValue *k) {
+  if (k->tag != LUA_TNUMBER) return 0;
+  double d = k->u.n;
+  if (!(d >= 1.0 && d <= 2147483647.0)) return 0;   /* also rejects NaN */
+  if (d != (double)(long long)d) return 0;
+  return (int)d;
+}
+
+/* Hash of any non-nil, non-NaN key. */
+static unsigned key_hash(const TValue *k) {
+  switch (k->tag) {
+    case LUA_TSTRING: return k->u.s->hash;
+    case LUA_TNUMBER: {
+      double d = k->u.n;
+      unsigned long long b;
+      if (d >= -9.0e18 && d <= 9.0e18 && d == (double)(long long)d) {
+        b = (unsigned long long)(long long)d;      /* -0.0 and 0.0 agree */
+      } else {
+        memcpy(&b, &d, sizeof b);
       }
-      t->array[n - 1] = *val;
-      pthread_mutex_unlock(&pfk_shared_state_lock);
-      return;
+      b ^= b >> 33; b *= 0xff51afd7ed558ccdULL; b ^= b >> 33;
+      return (unsigned)b;
+    }
+    case LUA_TBOOLEAN: return k->u.b ? 1u : 2u;
+    default: {
+      unsigned long long b = (unsigned long long)(uintptr_t)k->u.ptr;
+      b ^= b >> 33; b *= 0xff51afd7ed558ccdULL; b ^= b >> 33;
+      return (unsigned)b;
     }
   }
-  /* hash part */
-  int h;
-  if (key->tag == LUA_TSTRING)
-    h = (int)(key->u.s->hash % t->nhsize);
-  else if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n < 0) n = -n;
-    h = n % t->nhsize;
-  } else {
-    unsigned p = (unsigned)(uintptr_t)key->u.ptr;
-    h = (int)((p * 2654435761u) % t->nhsize);
-  }
-  /* Linear probe from the natural slot.  On collision (same h, different
-   * key) we must NOT overwrite the existing key — we keep probing to a
-   * genuinely empty slot.  The old code stopped at the first nil, which
-   * silently DROPPED new keys whenever their start slot was already
-   * occupied (the bug behind missing globals like `math`/`string`). */
-  for (int i = 0; i < t->nhsize; i++) {
-    int idx = (h + i) & (t->nhsize - 1);
-    T_Node *n = &t->hash[idx];
-    if (values_equal(&n->key, key)) {
-      n->val = *val;
-      pthread_mutex_unlock(&pfk_shared_state_lock);
-      return;
-    }
-    if (n->key.tag == LUA_TNIL) {
-      n->key = *key;
-      n->val = *val;
-      pthread_mutex_unlock(&pfk_shared_state_lock);
-      return;
-    }
-  }
-  /* hash part full: grow and reinsert all existing keys, then store the
-   * new one.  The old "overwrite natural slot" path silently clobbered an
-   * existing global (e.g. `print`) when nhsize was too small, which is
-   * why all stdlib lookups broke. */
-  int nhs = t->nhsize;
-  while (nhs <= t->nhsize) nhs *= 2;   /* at least one extra slot */
-  nhs = t->nhsize * 2; if (nhs < 8) nhs = 8;
+}
+
+/* nhsize is a power of two everywhere tables are created */
+static int key_slot(const TValue *k, int nhsize) {
+  return (int)(key_hash(k) & (unsigned)(nhsize - 1));
+}
+
+/* Grow/rehash the hash part to at least 'nhs' slots (dropping dead
+ * nil-valued tombstones).  Returns 0 on allocation failure. */
+static int hash_resize(T_Table *t, int nhs) {
   T_Node *nh = (T_Node *)calloc((size_t)nhs, sizeof(T_Node));
+  if (!nh) return 0;
   for (int i = 0; i < t->nhsize; i++) {
     T_Node *n = &t->hash[i];
-    if (n->key.tag == LUA_TNIL) continue;
-    int hh;
-    if (n->key.tag == LUA_TSTRING)
-      hh = (int)(n->key.u.s->hash % nhs);
-    else if (n->key.tag == LUA_TNUMBER) {
-      int n2 = (int)n->key.u.n; if (n2 < 0) n2 = -n2;
-      hh = n2 % nhs;
-    } else {
-      unsigned p2 = (unsigned)(uintptr_t)n->key.u.ptr;
-      hh = (int)((p2 * 2654435761u) % nhs);
-    }
-    int j = hh;
+    if (n->key.tag == LUA_TNIL || n->val.tag == LUA_TNIL) continue;
+    int j = key_slot(&n->key, nhs);
     while (nh[j].key.tag != LUA_TNIL) j = (j + 1) & (nhs - 1);
     nh[j] = *n;
   }
   free(t->hash);
   t->hash = nh;
   t->nhsize = nhs;
-  /* now store the new key in the grown table */
-  {
-    int hh;
-    if (key->tag == LUA_TSTRING)
-      hh = (int)(key->u.s->hash % nhs);
-    else if (key->tag == LUA_TNUMBER) {
-      int n2 = (int)key->u.n; if (n2 < 0) n2 = -n2;
-      hh = n2 % nhs;
-    } else {
-      unsigned p2 = (unsigned)(uintptr_t)key->u.ptr;
-      hh = (int)((p2 * 2654435761u) % nhs);
+  return 1;
+}
+
+/* Store into hash part (caller holds lock). */
+static void hash_set(T_Table *t, const TValue *key, const TValue *val) {
+  if (!t->hash || t->nhsize <= 0) {
+    if (!hash_resize(t, 4)) return;
+  }
+  /* existing key anywhere (other writers may have used other probe starts) */
+  for (int i = 0; i < t->nhsize; i++) {
+    if (values_equal(&t->hash[i].key, key)) { t->hash[i].val = *val; return; }
+  }
+  if (val->tag == LUA_TNIL) return;          /* deleting a missing key */
+  int h = key_slot(key, t->nhsize);
+  for (int i = 0; i < t->nhsize; i++) {
+    int idx = (h + i) & (t->nhsize - 1);
+    T_Node *n = &t->hash[idx];
+    if (n->key.tag == LUA_TNIL) { n->key = *key; n->val = *val; return; }
+  }
+  /* full: grow and insert */
+  int nhs = t->nhsize * 2; if (nhs < 8) nhs = 8;
+  if (!hash_resize(t, nhs)) return;
+  int j = key_slot(key, t->nhsize);
+  while (t->hash[j].key.tag != LUA_TNIL) j = (j + 1) & (t->nhsize - 1);
+  t->hash[j].key = *key;
+  t->hash[j].val = *val;
+}
+
+/* Try to grow array part to cover index n (T3).  Returns 1 on success. */
+static int array_grow(T_Table *t, int n) {
+  long long limit = 2LL * (long long)t->nasize + 64;
+  if ((long long)n > limit) return 0;                  /* too sparse */
+  long long ns = t->nasize ? t->nasize : 1;
+  while (ns < n) ns *= 2;
+  if (ns > 2147483647LL) ns = 2147483647LL;
+  if ((size_t)ns > ((size_t)-1) / sizeof(TValue)) return 0;
+  TValue *na = (TValue *)realloc(t->array, sizeof(TValue) * (size_t)ns);
+  if (!na) return 0;
+  t->array = na;
+  for (long long i = t->nasize; i < ns; i++) setnilvalue(&t->array[i]);
+  int old = t->nasize;
+  t->nasize = (int)ns;
+  /* migrate integer keys now covered by the array out of the hash */
+  for (int i = 0; i < t->nhsize; i++) {
+    T_Node *nd = &t->hash[i];
+    if (nd->key.tag != LUA_TNUMBER || nd->val.tag == LUA_TNIL) continue;
+    int k = key_array_index(&nd->key);
+    if (k > old && k <= t->nasize) {
+      t->array[k - 1] = nd->val;
+      setnilvalue(&nd->val);              /* leave key as tombstone */
     }
-    int j = hh;
-    while (t->hash[j].key.tag != LUA_TNIL) j = (j + 1) & (nhs - 1);
-    t->hash[j].key = *key;
-    t->hash[j].val = *val;
+  }
+  return 1;
+}
+
+/* table get: result = t[key] */
+void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result) {
+  (void)L;
+  setnilvalue(result);
+  if (!t || key->tag == LUA_TNIL) return;
+  if (key_is_nan(key)) return;                         /* T2 */
+  /*
+   * Hold the shared-state lock while reading: a concurrent worker may be
+   * growing the hash (realloc) — reading hash/nhsize mid-grow is unsafe.
+   */
+  pthread_mutex_lock(&pfk_shared_state_lock);
+  int ai = key_array_index(key);                       /* T1 */
+  if (ai >= 1 && ai <= t->nasize) {
+    *result = t->array[ai - 1];
+    pthread_mutex_unlock(&pfk_shared_state_lock);
+    return;
+  }
+  /* Scan the whole hash part: other writers (lua_raw*) may have placed a
+   * key at a different probe start, so a full scan is the safe lookup. */
+  for (int i = 0; i < t->nhsize; i++) {
+    T_Node *n = &t->hash[i];
+    if (values_equal(&n->key, key)) { *result = n->val; break; }
   }
   pthread_mutex_unlock(&pfk_shared_state_lock);
 }
 
-/* table length */
+/* table set: t[key] = val */
+void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
+  (void)L;
+  if (!t || key->tag == LUA_TNIL) return;
+  if (key_is_nan(key)) return;                         /* T2: ignore NaN key */
+  /* Serialize every mutation on the global shared-state lock. */
+  pthread_mutex_lock(&pfk_shared_state_lock);
+  int ai = key_array_index(key);                       /* T1 */
+  if (ai >= 1) {
+    if (ai <= t->nasize ||
+        (val->tag != LUA_TNIL && array_grow(t, ai))) { /* T3 sparse guard */
+      t->array[ai - 1] = *val;
+      /* drop any stale hash copy of this key */
+      for (int i = 0; i < t->nhsize; i++)
+        if (values_equal(&t->hash[i].key, key)) setnilvalue(&t->hash[i].val);
+      pthread_mutex_unlock(&pfk_shared_state_lock);
+      return;
+    }
+  }
+  hash_set(t, key, val);
+  pthread_mutex_unlock(&pfk_shared_state_lock);
+}
+
+/* table length: a border of the array part (T4) */
 int table_len(lua_State *L, const TValue *v) {
+  (void)L;
   if (v->tag == LUA_TSTRING)
     return (int)v->u.s->len;
-  if (v->tag == LUA_TTABLE)
-    return v->u.tab->nasize;
+  if (v->tag == LUA_TTABLE) {
+    T_Table *t = v->u.tab;
+    if (!t || t->nasize <= 0 || !t->array) return 0;
+    int n = t->nasize;
+    if (t->array[n - 1].tag != LUA_TNIL) return n;     /* full array */
+    if (t->array[0].tag == LUA_TNIL) return 0;
+    /* invariant: array[lo-1] non-nil, array[hi-1] nil */
+    int lo = 1, hi = n;
+    while (hi - lo > 1) {
+      int m = lo + (hi - lo) / 2;
+      if (t->array[m - 1].tag == LUA_TNIL) hi = m; else lo = m;
+    }
+    return lo;
+  }
   return 0;
 }
 

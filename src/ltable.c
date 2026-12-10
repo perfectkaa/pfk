@@ -4,15 +4,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* grow array part to hold at least idx */
-static void grow_array(T_Table *t, int idx) {
-  if (idx <= t->nasize) return;
-  int ns = t->nasize ? t->nasize : 1;
-  while (ns < idx) ns *= 2;
-  TValue *na = (TValue *)realloc(t->array, sizeof(TValue) * ns);
-  t->array = na;
-  for (int i = t->nasize; i < ns; i++) setnilvalue(&t->array[i]);
-  t->nasize = ns;
+/* ---- table-key canonicalisation helpers (T1/T2/T3; shared with lstate) ---- */
+
+/* 1 if number key is NaN */
+static int key_is_nan(const TValue *k) {
+  return k->tag == LUA_TNUMBER && k->u.n != k->u.n;
+}
+
+/* If key is an integral number in [1, INT_MAX] return it, else 0. */
+static int key_array_index(const TValue *k) {
+  if (k->tag != LUA_TNUMBER) return 0;
+  double d = k->u.n;
+  if (!(d >= 1.0 && d <= 2147483647.0)) return 0;   /* also rejects NaN */
+  if (d != (double)(long long)d) return 0;
+  return (int)d;
 }
 
 /* ensure hash part exists */
@@ -49,82 +54,25 @@ void lua_newtable(lua_State *L) {
 void lua_rawget(lua_State *L, int index) {
   StkId base = index2adr(L, index);
   T_Table *t = base->u.tab;
-  StkId key = stack(L) + top(L);
+  TValue key = *(stack(L) + top(L));
   top(L)--;                 /* pop key */
   top(L)++;                 /* push result slot */
   StkId p = stack(L) + top(L);
   setnilvalue(p);
-  if (!t || key->tag == LUA_TNIL) return;
-  if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n >= 1 && n <= t->nasize) {
-      *p = t->array[n - 1];
-      if (p->tag == LUA_TNIL) setnilvalue(p);
-      return;
-    }
-  }
-  ensure_hash(t);
-  int h;
-  if (key->tag == LUA_TSTRING)
-    h = (int)(key->u.s->hash % t->nhsize);
-  else if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n < 0) n = -n;
-    h = n % t->nhsize;
-  } else {
-    unsigned p2 = (unsigned)(uintptr_t)key->u.ptr;
-    h = (int)((p2 * 2654435761u) % t->nhsize);
-  }
-  for (int i = 0; i < t->nhsize; i++) {
-    int idx = (h + i) & (t->nhsize - 1);
-    T_Node *n = &t->hash[idx];
-    if (n->key.tag == LUA_TNIL) { setnilvalue(p); return; }
-    if (values_equal(&n->key, key)) { *p = n->val; return; }
-  }
-  setnilvalue(p);
+  if (!t || key.tag == LUA_TNIL || key_is_nan(&key)) return;
+  TValue v;
+  table_get(L, t, &key, &v);     /* T1/T2 canonical lookup */
+  *p = v;
 }
 
 void lua_rawset(lua_State *L, int index) {
   StkId base = index2adr(L, index);
   T_Table *t = base->u.tab;
-  StkId val = stack(L) + top(L) - 1;
-  StkId key = stack(L) + top(L) - 2;
+  TValue val = *(stack(L) + top(L) - 1);
+  TValue key = *(stack(L) + top(L) - 2);
   top(L)--;
   if (!t) return;
-  if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n >= 1) {
-      grow_array(t, n);
-      t->array[n - 1] = *val;
-      return;
-    }
-  }
-  if (key->tag == LUA_TNIL) return;
-  ensure_hash(t);
-  int h;
-  if (key->tag == LUA_TSTRING)
-    h = (int)(key->u.s->hash % t->nhsize);
-  else if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n < 0) n = -n;
-    h = n % t->nhsize;
-  } else {
-    unsigned p2 = (unsigned)(uintptr_t)key->u.ptr;
-    h = (int)((p2 * 2654435761u) % t->nhsize);
-  }
-  for (int i = 0; i < t->nhsize; i++) {
-    int idx = (h + i) & (t->nhsize - 1);
-    T_Node *n = &t->hash[idx];
-    if (n->key.tag == LUA_TNIL) {
-      n->key = *key;
-      n->val = *val;
-      return;
-    }
-    if (values_equal(&n->key, key)) {
-      n->val = *val;
-      return;
-    }
-  }
+  table_set(L, t, &key, &val);   /* T1/T2/T3 + grows hash (T6) */
 }
 
 void lua_rawgeti(lua_State *L, int index, lua_Integer n) {
@@ -134,34 +82,21 @@ void lua_rawgeti(lua_State *L, int index, lua_Integer n) {
   StkId p = stack(L) + top(L);
   setnilvalue(p);
   if (!t) return;
-  if (n >= 1 && n <= t->nasize) {
-    *p = t->array[n - 1];
-    if (p->tag == LUA_TNIL) setnilvalue(p);
-    return;
-  }
-  ensure_hash(t);
-  TValue key;
+  TValue key, v;
   setnvalue(&key, (lua_Number)n);
-  int h = (int)(((n < 0) ? -(int)n : (int)n) % t->nhsize);
-  for (int i = 0; i < t->nhsize; i++) {
-    int idx = (h + i) & (t->nhsize - 1);
-    T_Node *kn = &t->hash[idx];
-    if (kn->key.tag == LUA_TNIL) { setnilvalue(p); return; }
-    if (kn->key.tag == LUA_TNUMBER && kn->key.u.n == (lua_Number)n) {
-      *p = kn->val; return;
-    }
-  }
-  setnilvalue(p);
+  table_get(L, t, &key, &v);
+  *p = v;
 }
 
 void lua_rawseti(lua_State *L, int index, lua_Integer n) {
   StkId base = index2adr(L, index);
   T_Table *t = base->u.tab;
-  StkId val = stack(L) + top(L) - 1;
+  TValue val = *(stack(L) + top(L) - 1);
   top(L)--;
-  if (!t || n < 1) return;
-  grow_array(t, (int)n);
-  t->array[n - 1] = *val;
+  if (!t) return;
+  TValue key;
+  setnvalue(&key, (lua_Number)n);
+  table_set(L, t, &key, &val);
 }
 
 /* generic get/set */
@@ -194,54 +129,73 @@ void lua_setfield(lua_State *L, int index, const char *k) {
   table_set(L, t, &key, val);
 }
 
-/* iteration: array part, then hash part */
+/* make sure stack slots [0..need) exist */
+static int ensure_stack(lua_State *L, int need) {
+  if (need <= L->thread.stacksize) return 1;
+  int ns = L->thread.stacksize ? L->thread.stacksize : 16;
+  while (ns < need) ns *= 2;
+  TValue *s = (TValue *)realloc(L->thread.stack, sizeof(TValue) * (size_t)ns);
+  if (!s) return 0;
+  for (int i = L->thread.stacksize; i < ns; i++) setnilvalue(&s[i]);
+  L->thread.stack = s;
+  L->thread.stacksize = ns;
+  return 1;
+}
+
+/* iteration: array part, then hash part (T5).
+ * Position space: 0..nasize-1 = array slots, nasize+j = hash slot j.
+ * The previous key is located exactly (array index or the hash slot that
+ * holds an equal key) and iteration resumes from the following position,
+ * so every live key is visited exactly once and the loop terminates. */
 int lua_next(lua_State *L, int index) {
   StkId base = index2adr(L, index);
   T_Table *t = base->u.tab;
-  StkId key = stack(L) + top(L);
+  TValue key = *(stack(L) + top(L));
   if (!t) return 0;
 
-  int arr = 0;
-  if (key->tag == LUA_TNUMBER) {
-    int n = (int)key->u.n;
-    if (n >= 1) arr = n;
-  } else if (key->tag == LUA_TSTRING) {
-    ensure_hash(t);
-    int h = (int)(key->u.s->hash % t->nhsize);
-    for (int i = 0; i < t->nhsize; i++) {
-      int idx = (h + i) & (t->nhsize - 1);
-      if (t->hash[idx].key.tag == LUA_TNIL) break;
-      if (t->hash[idx].key.u.s == key->u.s) { arr = -(i + 1); break; }
-    }
+  pthread_mutex_lock(&pfk_shared_state_lock);
+  int pos;                                 /* next position to examine */
+  if (key.tag == LUA_TNIL) {
+    pos = 0;
   } else {
-    return 0;
+    int ai = key_array_index(&key);
+    if (ai >= 1 && ai <= t->nasize) {
+      pos = ai;                            /* array slot ai-1 done */
+    } else {
+      int found = -1;
+      for (int j = 0; j < t->nhsize; j++)
+        if (values_equal(&t->hash[j].key, &key)) { found = j; break; }
+      if (found < 0) { pthread_mutex_unlock(&pfk_shared_state_lock); return 0; }
+      pos = t->nasize + found + 1;
+    }
   }
 
-  /* continue array part */
-  for (int i = arr + 1; i <= t->nasize; i++) {
-    if (t->array[i - 1].tag != LUA_TNIL) {
-      StkId kp = stack(L) + top(L) + 1;
-      StkId vp = stack(L) + top(L) + 2;
-      setnvalue(kp, (lua_Number)i);
-      *vp = t->array[i - 1];
-      top(L) += 2;
-      return 1;
+  TValue rk, rv;
+  int ok = 0;
+  for (; pos < t->nasize; pos++) {
+    if (t->array[pos].tag != LUA_TNIL) {
+      setnvalue(&rk, (lua_Number)(pos + 1));
+      rv = t->array[pos];
+      ok = 1;
+      break;
     }
   }
-  /* hash part */
-  ensure_hash(t);
-  int start = (arr < 0) ? -arr - 1 : 0;
-  for (int i = start; i < t->nhsize; i++) {
-    if (t->hash[i].key.tag != LUA_TNIL) {
-      StkId kp = stack(L) + top(L) + 1;
-      StkId vp = stack(L) + top(L) + 2;
-      *kp = t->hash[i].key;
-      *vp = t->hash[i].val;
-      top(L) += 2;
-      return 1;
+  if (!ok) {
+    for (int j = pos - t->nasize; j >= 0 && j < t->nhsize; j++) {
+      T_Node *n = &t->hash[j];
+      if (n->key.tag != LUA_TNIL && n->val.tag != LUA_TNIL) {
+        rk = n->key; rv = n->val; ok = 1;
+        break;
+      }
     }
   }
-  return 0;
+  pthread_mutex_unlock(&pfk_shared_state_lock);
+  if (!ok) return 0;
+  if (!ensure_stack(L, top(L) + 3)) return 0;
+  *(stack(L) + top(L) + 1) = rk;
+  *(stack(L) + top(L) + 2) = rv;
+  top(L) += 2;
+  return 1;
 }
 
 /* rawgetp / rawsetp (light userdata keys) */
