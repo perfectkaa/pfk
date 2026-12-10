@@ -189,14 +189,55 @@ static int run_script(lua_State *L, const char *filename) {
   src[got] = 0;
   fclose(f);
 
+  L->errbuf[0] = 0;
   int status = dostring(L, src, got, filename);
   if (status != 0) {
-    fprintf(stderr, "%s: %s\n", filename, lua_tostring(L, -1) ? lua_tostring(L, -1) : "error");
+    const char *m = lua_tostring(L, -1);
+    if (!m && L->errbuf[0]) m = L->errbuf;
+    fprintf(stderr, "%s: %s\n", filename, m ? m : "error");
     lua_pop(L, 1);
     free(src);
     return 1;
   }
   free(src);
+  return 0;
+}
+
+/* -c in.pfk [-o out.pfkc]: compile only, write bytecode. */
+extern T_Closure *pfk_compile_closure(lua_State *L, const char *src, size_t len, const char *name);
+extern int pfk_dump_file(const Proto *p, const char *path);
+
+static int compile_file(lua_State *L, const char *in, const char *out) {
+  FILE *f = fopen(in, "rb");
+  if (!f) { fprintf(stderr, "pfk: cannot open file '%s'\n", in); return 1; }
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (sz < 0) { fclose(f); return 1; }
+  char *src = (char*)malloc((size_t)sz + 1);
+  if (!src) { fclose(f); return 1; }
+  size_t got = fread(src, 1, (size_t)sz, f);
+  src[got] = 0;
+  fclose(f);
+  L->errbuf[0] = 0;
+  T_Closure *cl = pfk_compile_closure(L, src, got, in);
+  free(src);
+  if (!cl) {
+    fprintf(stderr, "%s: %s\n", in, L->errbuf[0] ? L->errbuf : "compile error");
+    return 1;
+  }
+  char defout[1024];
+  if (!out) {
+    snprintf(defout, sizeof defout, "%s", in);
+    size_t n = strlen(defout);
+    if (n > 4 && strcmp(defout + n - 4, ".pfk") == 0) defout[n - 4] = 0;
+    strncat(defout, ".pfkc", sizeof defout - strlen(defout) - 1);
+    out = defout;
+  }
+  if (pfk_dump_file(cl->u.l.p, out) != 0) {
+    fprintf(stderr, "pfk: cannot write '%s'\n", out);
+    return 1;
+  }
   return 0;
 }
 
@@ -259,6 +300,25 @@ int main(int argc, char **argv) {
       if (i >= argc) { fprintf(stderr, "pfk: -e needs an argument\n"); lua_close(L); return 1; }
       status |= run_snippet(L, argv[i]);
       have_files = 1;  /* prevent falling through to REPL */
+    } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--compile") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "pfk: %s needs a file\n", argv[i]); lua_close(L); return 1; }
+      const char *in = argv[++i];
+      const char *out = NULL;
+      if (i + 2 < argc && strcmp(argv[i + 1], "-o") == 0) { out = argv[i + 2]; i += 2; }
+      else if (i + 1 < argc && strcmp(argv[i + 1], "-o") == 0) {
+        fprintf(stderr, "pfk: -o needs a file\n"); lua_close(L); return 1;
+      }
+      status |= compile_file(L, in, out);
+      have_files = 1;
+    } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+      printf("usage: pfk [options] [script.pfk|script.pfkc ...]\n"
+             "  -e code            run code\n"
+             "  -                  run script from stdin\n"
+             "  -c file [-o out]   compile file to bytecode (default out: file.pfkc)\n"
+             "  -v, --version      print version\n"
+             "  -h, --help         this help\n");
+      lua_close(L);
+      return 0;
     } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
       printf("%s\n", PFK_VERSION);
       lua_close(L);

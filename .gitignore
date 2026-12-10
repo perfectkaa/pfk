@@ -33,3 +33,5 @@ out_dbg_*.pfk
 out_*.tmp
 out_check.txt
 t1.tmp
+
+*.pfkc

@@ -1,0 +1,6 @@
+local M = {}
+local base = 40
+function M.answer() return base + 2 end
+local function mk(n) return function(x) return x * n end end
+M.triple = mk(3)
+return M

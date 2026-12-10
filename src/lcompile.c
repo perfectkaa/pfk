@@ -2007,7 +2007,17 @@ static __thread T_Closure *g_compile_result = NULL;
 /* Compile `src` into a closure WITHOUT touching the VM stack (safe to
  * call from inside a running chunk: load/dofile/require).  The chunk
  * runs as an ordinary 0-arg Lua function. */
+extern int pfk_is_bytecode(const char *buf, size_t len);
+extern T_Closure *pfk_undump(lua_State *L, const char *buf, size_t len, char *errbuf, size_t errsz);
+extern int pfk_undump_push(lua_State *L, const char *buf, size_t len, const char *name);
+
 T_Closure *pfk_compile_closure(lua_State *L, const char *src, size_t len, const char *name) {
+  if (pfk_is_bytecode(src, len)) {
+    char err[200];
+    T_Closure *cl = pfk_undump(L, src, len, err, sizeof err);
+    if (!cl) snprintf(L->errbuf, sizeof L->errbuf, "%s: %s", name ? name : "?", err);
+    return cl;
+  }
   int saved = g_compile_only;
   g_compile_only = 1;
   g_compile_result = NULL;
@@ -2017,6 +2027,8 @@ T_Closure *pfk_compile_closure(lua_State *L, const char *src, size_t len, const 
 }
 
 int compile_push(lua_State *L, const char *src, size_t len, const char *name) {
+  if (!g_compile_only && pfk_is_bytecode(src, len))
+    return pfk_undump_push(L, src, len, name);
   Compiler comp;
   memset(&comp, 0, sizeof(comp));
   comp.L = L;

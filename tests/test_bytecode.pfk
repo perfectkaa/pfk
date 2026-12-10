@@ -1,0 +1,39 @@
+-- test_bytecode.pfk: bytecode persistence (pfk -c / loading .pfkc).
+-- Run: ./pfk tests/test_bytecode.pfk </dev/null
+-- Compiles tests/mods/bcmod.pfk to bytecode with the CLI, then loads it
+-- through dofile/load and checks behaviour + corrupt-file rejection.
+
+local fails = 0
+local function check(name, cond)
+  if cond then print(name .. " ok") else print(name .. " FAIL") fails = fails + 1 end
+end
+
+local out = "tests/mods/bcmod.pfkc"
+os.execute("./pfk -c tests/mods/bcmod.pfk -o " .. out)
+
+local f = io.open(out, "rb")
+check("compile writes file", f ~= nil)
+local data = nil
+if f then data = io.read(f, "a") io.close(f) end
+check("magic header", data ~= nil and string.sub(data, 2, 4) == "PFK")
+
+local M = dofile(out)
+check("dofile bytecode", type(M) == "table")
+if type(M) == "table" then
+  check("bytecode function", M.answer() == 42)
+  check("bytecode closure upvalue", M.triple(5) == 15)
+end
+
+if data then
+  local g = load(data)
+  check("load bytecode string", type(g) == "function")
+  if type(g) == "function" then check("loaded chunk runs", g().answer() == 42) end
+  local bad = load(string.sub(data, 1, 20))
+  check("truncated rejected", bad == nil)
+end
+
+local ok = pcall(dofile, "tests/mods/missing_nothing.pfkc")
+check("missing file errors", not ok)
+
+os.remove(out)
+if fails == 0 then print("ALL BYTECODE TESTS PASSED") else print(fails .. " bytecode test(s) failed") end

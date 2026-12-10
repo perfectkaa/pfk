@@ -90,7 +90,7 @@ test: all
 		tests/test_locals.pfk tests/test_calls.pfk tests/test_loops.pfk \
 		tests/test_closures.pfk tests/test_regress.pfk \
 		tests/test_stdlib.pfk tests/test_genfor.pfk tests/test_ops.pfk \
-		tests/test_pcall.pfk tests/test_methods.pfk tests/test_require.pfk; do \
+		tests/test_pcall.pfk tests/test_methods.pfk tests/test_require.pfk tests/test_bytecode.pfk; do \
 		echo "--- $$t"; \
 		./$(BIN) $$t </dev/null || { echo "FAILED: $$t"; exit 1; }; \
 	done

@@ -85,7 +85,7 @@ Also working (each covered by a test file):
 | 3 | Universal syntax aliases + web/ai modules | ✅ done |
 | 4 | Real closure/upvalue table (local closures, nested fns) | ✅ done |
 | 5 | Goroutine thread-safety: safe shared-global access | ✅ done (shared-state lock) |
-| 6 | Bytecode persistence / JIT experiments | 🔬 exploring |
+| 6 | Bytecode persistence (`pfk -c`, `.pfkc`) ✅ / JIT experiments 🔬 | partial |
 
 ## Building
 

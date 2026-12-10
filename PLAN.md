@@ -29,7 +29,8 @@
    └─ per-function protos + upvalues (eeea891)
 12. [x] ✅ 12. NEW FEATURE: fix recursion + multi-value returns as language features — proper tail/mutual recursion via correct callee register window in exec_lua/do_call (no C-stack overflow for reasonable depth; add depth guard with clean error), multi-value `local a,b,c = ...` and `return a,b` with OP_RETUR
    └─ recursion, depth guard, multi-return/multi-local (eeea891)
-13. [ ] 13. NEW FEATURE Phase 6 (scoped MVP): bytecode persistence — `pfk --compile file.pfk -o file.pfkc` / `pfk file.pfkc` to dump/load Proto+constants (versioned header, magic+PFL_VERSION from lprefix.h, reject mismatched/corrupt files with clean error, never trust lengths without bounds checks). Add `pf
+13. [x] ✅ 🔄 13. NEW FEATURE Phase 6 (scoped MVP): bytecode persistence — `pfk --compile file.pfk -o file.pfkc` / `pfk file.pfkc` to dump/load Proto+constants (versioned header, magic+PFL_VERSION from lprefix.h, reject mismatched/corrupt files with clean error, never trust lengths without bounds checks). Add `pf
+   └─ src/ldump.c: pfk -c/-o, .pfkc run/dofile/load/require, validated loader; io.open mode / io.read fmt / io.write fixes; test_bytecode passes; all 24 test files pass. ASan fuzz run was blocked by tool sandbox (not verified).
    └─ bytecode persistence deferred — next session
    └─ bytecode persistence not started
 14. [x] ✅ 14. NEW FEATURES (small, high-value, only if steps 11-13 land cleanly): (a) `require`/`dofile` with relative-path resolution + cycle detection in lbaselib/lapi, (b) string interpolation only if lexer change is trivially safe — otherwise skip, (c) CLI: `./pfk -e`, `./pfk -`, `--version/--help`, scrip
