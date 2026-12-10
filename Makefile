@@ -88,7 +88,9 @@ test: all
 	@for t in tests/test.pfk tests/test_powmod.pfk tests/test_if.pfk \
 		tests/test_math.pfk tests/test_string.pfk tests/test_logical.pfk \
 		tests/test_locals.pfk tests/test_calls.pfk tests/test_loops.pfk \
-		tests/test_closures.pfk tests/test_regress.pfk; do \
+		tests/test_closures.pfk tests/test_regress.pfk \
+		tests/test_stdlib.pfk tests/test_genfor.pfk tests/test_ops.pfk \
+		tests/test_pcall.pfk tests/test_methods.pfk tests/test_require.pfk; do \
 		echo "--- $$t"; \
 		./$(BIN) $$t </dev/null || { echo "FAILED: $$t"; exit 1; }; \
 	done

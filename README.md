@@ -63,6 +63,19 @@ upvalues (`tests/test_closures.pfk`). Goroutine access to the shared
 global table is safe (global shared-state lock); see `docs/USAGE.md` →
 *Known limitations*.
 
+Also working (each covered by a test file):
+
+- generic `for k, v in pairs(t)` / `ipairs(t)` / custom iterators, `next`
+- real error handling: `pcall`, `xpcall`, `error`, `assert`; runtime
+  errors ("attempt to index a nil value", "attempt to call a nil value",
+  stack overflow) can be caught, and uncaught ones exit with status 1
+- methods: `function obj:m()`, `obj:m()`, `function a.b.c()`, string
+  methods `s:upper()`, `("x"):rep(3)`
+- modules: `require` (with `package.path` / `PFK_PATH`, `package.loaded`
+  caching, loop detection), `dofile`, `load`
+- `//` floor division, string comparison `"a" < "b"`, Lua-correct
+  `string.format` / `sub` / `byte` / `rep`, `table.insert` / `remove` / `concat`
+
 ## Roadmap
 
 | Phase | Focus | Status |

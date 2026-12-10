@@ -78,6 +78,15 @@ The asserted test suite:
 | `tests/test_ai.pfk` | AI / dev-tool primitive smoke test |
 | `tests/test_web.pfk` | web-server module: `web.listen` / `web.stop` |
 | `tests/test_fast.pfk` | fast-numeric / tight-loop smoke test |
+| `tests/test_stdlib.pfk` | string.sub/rep/format, table.insert/remove/concat, unpack |
+| `tests/test_genfor.pfk` | generic for with pairs/ipairs/custom iterators, break, nesting |
+| `tests/test_ops.pfk` | `//`, `%`, string comparison, tonumber, string.find, next |
+| `tests/test_pcall.pfk` | pcall/xpcall/error/assert, runtime errors, overflow guard |
+| `tests/test_methods.pfk` | `function a.b()`, `obj:m()`, string methods |
+| `tests/test_require.pfk` | require/package.loaded/cycles, dofile, load (uses `tests/mods/`) |
+
+Run any test on its own, no `make test` needed:
+`./pfk tests/test_pcall.pfk </dev/null` (prints `ALL ... OK` and exits 0 when every check passes).
 
 Ad-hoc probes live under `tests/_*.pfk` (git-ignored) and are not part
 of `make test`.
@@ -87,11 +96,16 @@ of `make test`.
 PFK is a deliberately small, experimental compiler. The following are
 **work-in-progress** (may hang or mis-evaluate):
 
-- Recursion is depth-guarded (2500 frames; deeper fails cleanly
-  instead of segfaulting). Tail calls are not optimized.
+- Recursion is depth-guarded (2500 frames plus a C-stack byte budget).
+  Going deeper raises a catchable "stack overflow" error. Tail calls
+  are not optimized.
 - `...` varargs are not supported yet.
-- Table-field calls through the stdlibs are threaded but not covered
-  by asserted tests; treat as experimental.
+- Metatables (`setmetatable` `__index` and similar) are not enforced
+  by the VM yet. Strings have a built-in method lookup through
+  `string`.
+- Bytecode persistence (roadmap phase 6) is not implemented.
+- Pattern matching in `string.find` is plain substring only (no Lua
+  patterns).
 
 > Goroutine access to the shared global table is **now safe**: the
 > shared `gtable` / string pool are serialized by a global
