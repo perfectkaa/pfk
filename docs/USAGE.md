@@ -87,10 +87,9 @@ of `make test`.
 PFK is a deliberately small, experimental compiler. The following are
 **work-in-progress** (may hang or mis-evaluate):
 
-- Recursive function calls
-- Multi-value `local` declarations
-- `fn` (universal-syntax) always registers a **global** name; local
-  closures need a real closure-table upgrade (follow-up).
+- Recursion is depth-guarded (2500 frames; deeper fails cleanly
+  instead of segfaulting). Tail calls are not optimized.
+- `...` varargs are not supported yet.
 - Table-field calls through the stdlibs are threaded but not covered
   by asserted tests; treat as experimental.
 

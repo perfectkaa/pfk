@@ -51,7 +51,7 @@ Unknown escapes keep the literal character after the backslash
 | Add/sub | `+`  `-` | ✅ |
 | Concat | `..` | ✅ |
 | Comparisons | `==`  `~=`  `<`  `<=`  `>`  `>=` | ✅ |
-| Logical | `and`  `or`  `not` | ⚠️ |
+| Logical | `and`  `or`  `not` | ✅ |
 
 ## Statements
 
@@ -69,27 +69,32 @@ elseif cond2 then
   ...
 else
   ...
-end                   -- if / elseif / else / end               ⚠️
+end                   -- if / elseif / else / end               ✅
 
 while cond do
   ...
-end                   -- while loop                            ⚠️
+end                   -- while loop (with break)               ✅
 
 for i = 1, 10 do
   ...
-end                   -- numeric for loop                       ⚠️
+end                   -- numeric for loop (pre-test, ± step)   ✅
 ```
 
 ```pfk
 function f(a, b)
   return a + b
 end
-f(2, 3)               -- define + call a function                ⚠️
+f(2, 3)               -- define + call a function                ✅
+local a, b = f(2, 3)    -- multi-value local                       ✅
+local function fact(n)  -- recursive local function (params bound) ✅
+  if n <= 1 then return 1 end
+  return n * fact(n - 1)
+end
 ```
 
 ```pfk
 local t = { 1, 2, 3, name = "v" }
-t[1]                  -- index a table                            ⚠️
+t[1]                  -- index a table                            ✅
 t.name                -- named field                                ✅
 math.abs(-5)          -- table-field call / chaining               ✅
 local r = math.pi     -- read a stdlib field into a local          ✅
@@ -108,7 +113,7 @@ they lower to.
 | Alias | Maps to | Notes |
 |-------|---------|-------|
 | `let x = ...` | `local x = ...` | Rust/JS-style local |
-| `fn name(args) ... end` | function declaration | Always registers a **global** name; local closures need a real closure table (follow-up) |
+| `fn name(args) ... end` | function declaration | Real closures: stores to a visible local if one exists, else a global |
 | `match expr { a => stmt, b => stmt }` | `if expr == a then ... end` chain | Rust-style equality dispatch |
 | `if cond:` / `while cond:` (colon form) | same as `if cond then` / `while cond do` | Python-style block openers, closed by `end` |
 | `goroutine(function() ... end)` | `coro.spawn(...)` + shared worker pool | Go-style; pool is a single OS thread on phones by default |

@@ -135,6 +135,8 @@ typedef enum {
   OP_NEWTABLE,
   OP_CLOSURE,   /* [A][sBx]    R(A)=closure(proto[sBx]) */
   OP_GOSPAWN,   /* [A][B][C]   spawn goroutine: run R(A) with R(A+1)..R(A+B); C=ignore result. R(A)=goroutine id */
+  OP_GETUP,     /* [A][B]      R(A) = upvalue[B] */
+  OP_SETUP,     /* [A][B]      upvalue[B] = R(A) */
   OP_NUM
 } OpCode;
 
@@ -178,13 +180,32 @@ typedef struct Proto {
   int linedefined;
   char **locnames;
   int nlocnames;
+  /* --- per-function prototypes (closures/recursion) --- */
+  int numparams;          /* params live at R(1..numparams); R(0)=callee */
+  int is_vararg;
+  struct Proto **protos;  /* nested functions, indexed by OP_CLOSURE sBx */
+  int nprotos;
+  int nupvals;            /* upvalue descriptors: */
+  unsigned char *up_instack; /* 1 = enclosing frame register, 0 = enclosing upvalue */
+  int *up_idx;
 } Proto;
+
+/* Upvalue cell.  While open it aliases an ABSOLUTE stack index of its
+ * owner state (index, not pointer: the stack may be realloc'd); when
+ * the owning frame returns it is closed and owns the value. */
+typedef struct UpVal {
+  struct lua_State *owner;
+  int idx;
+  int open;
+  TValue val;
+  struct UpVal *next;
+} UpVal;
 
 typedef struct T_Closure {
   unsigned char isC;
   union {
     struct { lua_CFunction f; int nup; TValue *upval; } c;
-    struct { Proto *p; int nup; TValue *upval; } l;
+    struct { Proto *p; int nup; UpVal **upval; } l;
   } u;
 } T_Closure;
 
@@ -218,6 +239,7 @@ typedef struct lua_State {
   int errfunc;
   int errline;
   int nref;
+  struct UpVal *openup;   /* open upvalues of this state, any order */
 } lua_State;
 
 #define top(L)     ((L)->thread.top)

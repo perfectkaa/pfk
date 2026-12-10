@@ -387,7 +387,9 @@ static void worker_run(Worker *w) {
                 L->thread.stack[PFK_CSTAGE + i].u.n);
     }
 
-    lua_pcall(L, 0, 0, 0);
+    /* BUGFIX: args were staged but lua_pcall was told nargs=0, so a
+     * goroutine's parameters were always nil. */
+    lua_pcall(L, job->nargs, 0, 0);
 
     pthread_mutex_lock(&g_gq->m);
     g_gq->pending--;
@@ -475,6 +477,7 @@ void pfk_go_shutdown(void) {
 
 /* Enqueue a closure to run on the shared pool.  Args are already
  * staged in L->thread.stack[0..nargs).  Returns a job id (>=0) or -1. */
+static T_Closure *snapshot_closure(T_Closure *cl);
 int pfk_go_spawn(lua_State *L, T_Closure *fcl, int nargs) {
   if (go_shutdown) return -1;
   if (nargs < 0) nargs = 0;
@@ -489,7 +492,7 @@ int pfk_go_spawn(lua_State *L, T_Closure *fcl, int nargs) {
     return -1;
   }
   GoJob *slot = &g_gq->queue[g_gq->tail];
-  slot->cl = fcl;
+  slot->cl = snapshot_closure(fcl);   /* close upvalues before crossing threads */
   slot->L  = L;
   slot->nargs = nargs;
   for (int i = 0; i < nargs; i++)
@@ -562,8 +565,81 @@ void pfk_go_run_on_worker(int (*run)(void *), void *arg) {
  * needs no new opcodes.  (OP_CLOSURE still shares the chunk proto:
  * nested Lua closures are not yet supported — a pre-existing core
  * limitation, not a universal-mode regression.) */
+/* ---------------- upvalues ----------------
+ * An open UpVal aliases an ABSOLUTE stack index of its owner state (an
+ * index, not a pointer, because the stack is realloc'd as it grows).
+ * When the frame that owns the slot returns, the cell is closed: the
+ * value is copied into the cell and the cell leaves the open list. */
+static UpVal *find_upval(lua_State *L, int idx) {
+  for (UpVal *u = L->openup; u; u = u->next)
+    if (u->open && u->idx == idx) return u;
+  UpVal *u = (UpVal *)calloc(1, sizeof(UpVal));
+  if (!u) { fprintf(stderr, "pfk: out of memory (upvalue)\n"); exit(1); }
+  u->owner = L;
+  u->idx = idx;
+  u->open = 1;
+  setnilvalue(&u->val);
+  u->next = L->openup;
+  L->openup = u;
+  return u;
+}
+static void close_upvals(lua_State *L, int level) {
+  UpVal **pp = &L->openup;
+  while (*pp) {
+    UpVal *u = *pp;
+    if (u->open && u->idx >= level) {
+      u->val = L->thread.stack[u->idx];
+      u->open = 0;
+      *pp = u->next;
+      u->next = NULL;
+    } else {
+      pp = &u->next;
+    }
+  }
+}
+static TValue *upval_ref(UpVal *u) {
+  return u->open ? &u->owner->thread.stack[u->idx] : &u->val;
+}
+/* Copy a Lua closure with every upvalue CLOSED over its current value.
+ * Used when a closure crosses to a goroutine worker thread so the worker
+ * never reads (or races a realloc of) the spawning thread's stack. */
+static T_Closure *snapshot_closure(T_Closure *cl) {
+  if (!cl || cl->isC || cl->u.l.nup <= 0) return cl;
+  T_Closure *n = (T_Closure *)malloc(sizeof(T_Closure));
+  if (!n) return cl;
+  *n = *cl;
+  n->u.l.upval = (UpVal **)calloc((size_t)cl->u.l.nup, sizeof(UpVal *));
+  for (int i = 0; i < cl->u.l.nup; i++) {
+    UpVal *u = (UpVal *)calloc(1, sizeof(UpVal));
+    u->open = 0;
+    u->val = *upval_ref(cl->u.l.upval[i]);
+    n->u.l.upval[i] = u;
+  }
+  return n;
+}
+
+/* Recursion guard: exec_lua recurses on the C stack, so bound it and fail
+ * with a clean message instead of a segfault. */
+#ifndef PFK_MAX_CALLDEPTH
+#define PFK_MAX_CALLDEPTH 2500
+#endif
+static __thread int g_calldepth = 0;
+
+static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs);
 static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresults) {
-  (void)nargs;
+  (void)nresults;
+  if (++g_calldepth > PFK_MAX_CALLDEPTH) {
+    fprintf(stderr, "pfk: stack overflow (call depth > %d) — runaway recursion?\n",
+            PFK_MAX_CALLDEPTH);
+    exit(1);
+  }
+  int r_ = pfk_exec_body(L, cl, base, nargs);
+  g_calldepth--;
+  return r_;
+}
+
+static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
+  int nresults = 0;
   (void)nresults;
   if (trace_vm())
     fprintf(stderr, "  [exec_lua enter] cl=%p base=%d nargs=%d nres=%d ncode=%d\n",
@@ -583,6 +659,9 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
   Bytecode *pc = code;
   int reg_base = base;
   int ret = 0;
+  /* Missing arguments read as nil: params live at R(1..numparams). */
+  for (int i = nargs + 1; i <= cl->u.l.p->numparams; i++)
+    setnilvalue(&L->thread.stack[reg_base + i]);
 
   while (pc < code + ncode) {
     Bytecode inst = *pc++;
@@ -617,7 +696,7 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
         setnvalue(dst, (lua_Number)sBx);
         break;
 
-      case OP_NIL:
+      case OP_NIL:   /* R(A..A+B) = nil; every call site uses B=0 (one slot) */
         for (int i = a; i <= a + b; i++)
           setnilvalue(&L->thread.stack[reg_base + i]);
         break;
@@ -809,16 +888,42 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
       }
 
       case OP_CLOSURE: {
+        /* BUGFIX: closures used to share the CHUNK's prototype, so calling
+         * any function re-ran the whole file (no params, no recursion).
+         * Now sBx selects the nested prototype and upvalues are captured
+         * per the prototype's descriptors. */
+        Proto *pp = cl->u.l.p;
+        if (sBx < 0 || sBx >= pp->nprotos) { setnilvalue(dst); break; }
+        Proto *np = pp->protos[sBx];
         T_Closure *newcl = (T_Closure *)malloc(sizeof(T_Closure));
         newcl->isC = 0;
-        newcl->u.l.p = cl->u.l.p;
-        newcl->u.l.nup = 0;
+        newcl->u.l.p = np;
+        newcl->u.l.nup = np->nupvals;
         newcl->u.l.upval = NULL;
-        setclvalue(dst, newcl);
+        if (np->nupvals > 0) {
+          newcl->u.l.upval = (UpVal **)calloc((size_t)np->nupvals, sizeof(UpVal *));
+          for (int i = 0; i < np->nupvals; i++) {
+            if (np->up_instack[i])
+              newcl->u.l.upval[i] = find_upval(L, reg_base + np->up_idx[i]);
+            else
+              newcl->u.l.upval[i] = (np->up_idx[i] < cl->u.l.nup)
+                ? cl->u.l.upval[np->up_idx[i]] : find_upval(L, reg_base);
+          }
+        }
+        setclvalue(&L->thread.stack[reg_base + a], newcl);
         if (trace_vm())
-          fprintf(stderr, "  [OP_CLOSURE] a=%d newcl=%p proto=%p\n", a, (void*)newcl, (void*)cl->u.l.p);
+          fprintf(stderr, "  [OP_CLOSURE] a=%d newcl=%p proto=%p nup=%d\n", a, (void*)newcl, (void*)np, np->nupvals);
         break;
       }
+
+      case OP_GETUP:
+        if (b < cl->u.l.nup) *dst = *upval_ref(cl->u.l.upval[b]);
+        else setnilvalue(dst);
+        break;
+
+      case OP_SETUP:
+        if (b < cl->u.l.nup) *upval_ref(cl->u.l.upval[b]) = *dst;
+        break;
 
       case OP_CALL: {
         int narg = b;
@@ -887,7 +992,13 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
       }
 
       case OP_RETURN: {
+        /* return R(A..A+B-1).  Close captured locals FIRST (the copy below
+         * may overwrite them), then move results down to R(0..B-1) where
+         * the caller expects them (call_base). */
         int nret = b;
+        close_upvals(L, reg_base);
+        for (int i = 0; i < nret; i++)
+          L->thread.stack[reg_base + i] = L->thread.stack[reg_base + a + i];
         L->thread.top = reg_base + nret;
         ret = nret;
         return ret;
@@ -922,6 +1033,7 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
     }
   }
 
+  close_upvals(L, reg_base);
   L->thread.top = reg_base;
   return 0;
 }

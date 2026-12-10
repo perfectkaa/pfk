@@ -78,6 +78,7 @@ static int cg_emit_rel(CodeGen *cg, int opc, int a) {
 }
 static void cg_patch_rel(CodeGen *cg, int idx, int target) {
   int t = target;
+  if (idx < 0 || idx >= cg->size) return;
   if (t < 0) t = 0;
   if (t > 0x3FFF) t = 0x3FFF;          /* 14-bit absolute index */
   unsigned ub = (unsigned)t & 0x3FFF;
@@ -121,7 +122,7 @@ typedef struct {
   int nextreg;    /* next free register in this scope */
 } Scope;
 
-typedef struct {
+typedef struct Compiler {
   CodeGen cg;
   Lexer lx;
   /* two-slot lookahead ring: buf[0] is the next token, buf[1] the one
@@ -138,6 +139,14 @@ typedef struct {
   int *brk; int nbrk; int brkcap;
   int loopdepth;
   int loopbrk[64];   /* nbrk at loop entry, per depth */
+  /* ---- per-function state (one Compiler "frame" per function) ----
+   * While a nested function body is compiled, the enclosing function's
+   * whole state is snapshotted into `outer` and this struct is reset;
+   * name resolution walks the `outer` chain to find upvalues. */
+  struct Compiler *outer;
+  Proto **protos; int nprotos; int protocap;   /* nested prototypes */
+  char **upnames; unsigned char *upinst; int *upidx; int nup; int upcap;
+  int numparams;
 } Compiler;
 
 static Token peek(Compiler *c) {
@@ -267,16 +276,83 @@ static int declare_local(Compiler *c, const char *name, int reg) {
   return reg;
 }
 static int find_local(Compiler *c, const char *name) {
+  if (!name) return -1;
   for (int i = c->nscope - 1; i >= 0; i--) {
     Scope *s = &c->stack[i];
-    for (int j = 0; j < s->n; j++)
+    /* newest declaration wins (shadowing) */
+    for (int j = s->n - 1; j >= 0; j--)
       if (!strcmp(s->vars[j].name, name))
         return s->vars[j].reg;
   }
   return -1;
 }
 
-typedef struct { int reg; } ExprResult;
+/* ---------------- upvalue resolution ----------------
+ * A name that is not a local of the current function but IS a local
+ * (or upvalue) of an enclosing function becomes an upvalue.  Descriptor
+ * semantics match the VM's OP_CLOSURE: instack=1 captures the enclosing
+ * frame's register idx, instack=0 re-uses the enclosing closure's
+ * upvalue idx. */
+static int add_upval(Compiler *fs, const char *name, int instack, int idx) {
+  if (fs->nup >= fs->upcap) {
+    fs->upcap = fs->upcap ? fs->upcap * 2 : 8;
+    fs->upnames = (char **)realloc(fs->upnames, sizeof(char *) * fs->upcap);
+    fs->upinst = (unsigned char *)realloc(fs->upinst, fs->upcap);
+    fs->upidx = (int *)realloc(fs->upidx, sizeof(int) * fs->upcap);
+  }
+  size_t n = strlen(name);
+  char *copy = (char *)malloc(n + 1);
+  memcpy(copy, name, n + 1);
+  fs->upnames[fs->nup] = copy;
+  fs->upinst[fs->nup] = (unsigned char)instack;
+  fs->upidx[fs->nup] = idx;
+  return fs->nup++;
+}
+static int resolve_upval(Compiler *fs, const char *name) {
+  if (!name) return -1;
+  for (int i = 0; i < fs->nup; i++)
+    if (!strcmp(fs->upnames[i], name)) return i;
+  if (!fs->outer) return -1;
+  int r = find_local(fs->outer, name);
+  if (r >= 0) return add_upval(fs, name, 1, r);
+  int u = resolve_upval(fs->outer, name);
+  if (u >= 0) return add_upval(fs, name, 0, u);
+  return -1;
+}
+/* Load variable `name` (local / upvalue / global) into register dst. */
+static void emit_load_name(Compiler *c, const char *name, int dst) {
+  int lr = find_local(c, name);
+  if (lr >= 0) {
+    if (lr != dst) cg_emit(&c->cg, MAKE_ABC(OP_MOVE, dst, lr, 0));
+    return;
+  }
+  int u = resolve_upval(c, name);
+  if (u >= 0) { cg_emit(&c->cg, MAKE_ABC(OP_GETUP, dst, u, 0)); return; }
+  T_String *ns = intern_string(c->L, name ? name : "", name ? (unsigned int)strlen(name) : 0);
+  cg_emit(&c->cg, MAKE_ABx(OP_GETG, dst, cg_const_str(&c->cg, ns)));
+}
+/* Store register src into variable `name` (local / upvalue / global). */
+static void emit_store_name(Compiler *c, const char *name, int src) {
+  int lr = find_local(c, name);
+  if (lr >= 0) {
+    if (lr != src) cg_emit(&c->cg, MAKE_ABC(OP_MOVE, lr, src, 0));
+    return;
+  }
+  int u = resolve_upval(c, name);
+  if (u >= 0) { cg_emit(&c->cg, MAKE_ABC(OP_SETUP, src, u, 0)); return; }
+  T_String *ns = intern_string(c->L, name ? name : "", name ? (unsigned int)strlen(name) : 0);
+  cg_emit(&c->cg, MAKE_ABC(OP_SETG, cg_const_str(&c->cg, ns), 0, src));
+}
+
+/* callpc1: (index of the OP_CALL that produced this value) + 1, or 0.
+ * Lets multi-assignment widen a trailing call to several results. */
+typedef struct { int reg; int callpc1; } ExprResult;
+
+/* Re-encode an OP_CALL to request `nres` results. */
+static void patch_call_nres(CodeGen *cg, int pc, int nres) {
+  Bytecode i = cg->data[pc];
+  cg->data[pc] = MAKE_ABC(OP_GET_OPCODE(i), OP_GET_A(i), OP_GET_B(i), nres);
+}
 
 static ExprResult parse_expr(Compiler *c);
 static ExprResult parse_block(Compiler *c, TokKind until);
@@ -285,6 +361,7 @@ static ExprResult parse_call(Compiler *c, Token fn, int nres);
 static ExprResult parse_suffixed_atom(Compiler *c);
 static ExprResult parse_primary(Compiler *c);
 static ExprResult parse_match(Compiler *c);
+static int parse_function_expr(Compiler *c);
 static ExprResult parse_power(Compiler *c);
 static ExprResult parse_unary(Compiler *c);
 static ExprResult parse_muldiv(Compiler *c);
@@ -468,21 +545,21 @@ static ExprResult parse_unary(Compiler *c) {
     ExprResult e = parse_unary(c);
     int reg = fresh_reg(c);
     cg_emit(cg, MAKE_ABC(OP_NOT, reg, e.reg, 0));
-    return (ExprResult){reg};
+    return (ExprResult){reg, 0};
   }
   if (t.kind == T_OP && t.op == LOP_SUB) {
     advance(c);
     ExprResult e = parse_unary(c);
     int reg = fresh_reg(c);
     cg_emit(cg, MAKE_ABC(OP_UNM, reg, e.reg, 0));
-    return (ExprResult){reg};
+    return (ExprResult){reg, 0};
   }
   if (t.kind == T_OP && t.op == LOP_LEN) {
     advance(c);
     ExprResult e = parse_unary(c);
     int reg = fresh_reg(c);
     cg_emit(cg, MAKE_ABC(OP_LEN, reg, e.reg, 0));
-    return (ExprResult){reg};
+    return (ExprResult){reg, 0};
   }
   return parse_power(c);
 }
@@ -513,34 +590,34 @@ static ExprResult parse_primary(Compiler *c) {
       int reg = fresh_reg(c);
       int ci = cg_const_num(cg, t.num);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_TRUE: {
       advance(c);
       int reg = fresh_reg(c);
       int ci = cg_const_bool(cg, 1);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_FALSE: {
       advance(c);
       int reg = fresh_reg(c);
       int ci = cg_const_bool(cg, 0);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_NIL: {
       advance(c);
       int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_NIL, reg, 1, 0));
-      return (ExprResult){reg};
+      cg_emit(cg, MAKE_ABC(OP_NIL, reg, 0, 0));
+      return (ExprResult){reg, 0};
     }
     case T_STRING: {
       advance(c);
       int reg = fresh_reg(c);
       int ci = cg_const_str(cg, t.str);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_MATCH: {
       /* Expression form: `local x = match v { 1 => a, _ => b }`.
@@ -550,17 +627,8 @@ static ExprResult parse_primary(Compiler *c) {
     }
     case T_FUNCTION: {
       advance(c);
-      if (match_op(c, LOP_LPAREN)) {
-        while (!match_op(c, LOP_RPAREN)) {
-          if (peek(c).kind == T_NAME) advance(c);
-          else break;
-          match_op(c, LOP_COMMA);
-        }
-      }
-      parse_block(c, T_END);
-      int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_CLOSURE, reg, 0, 0));
-      return (ExprResult){reg};
+      int reg = parse_function_expr(c);
+      return (ExprResult){reg, 0};
     }
     default: break;
   }
@@ -588,15 +656,8 @@ static ExprResult parse_primary(Compiler *c) {
 
     /* Plain reference (no call): load the local or global into a fresh
      * temp reg so binary operators have a dedicated source slot. */
-    int localreg = find_local(c, fn.name);
     int reg = fresh_reg(c);
-    if (localreg >= 0) {
-      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, localreg, 0));
-    } else {
-      T_String *ns = intern_string(c->L, fn.name, (unsigned int)strlen(fn.name));
-      int ci = cg_const_str(cg, ns);
-      cg_emit(cg, MAKE_ABx(OP_GETG, reg, ci));
-    }
+    emit_load_name(c, fn.name, reg);
     /* suffix chain: .name or [expr] — applied to a plain reference */
     for (;;) {
       Token s = peek(c);
@@ -637,16 +698,19 @@ static ExprResult parse_primary(Compiler *c) {
         } while (match_op(c, LOP_COMMA));
       }
       match_op(c, LOP_RPAREN);
+      int pc = cg->size;
       cg_emit(cg, MAKE_ABC(OP_CALL, reg, narg, 1));
+      ExprResult rr = {reg, pc + 1};
+      return rr;
     }
-    return (ExprResult){reg};
+    return (ExprResult){reg, 0};
   }
 
   /* unknown: nil */
   advance(c);
   int reg = fresh_reg(c);
-  cg_emit(cg, MAKE_ABC(OP_NIL, reg, 1, 0));
-  return (ExprResult){reg};
+  cg_emit(cg, MAKE_ABC(OP_NIL, reg, 0, 0));
+  return (ExprResult){reg, 0};
 }
 
 /* parse_suffixed_atom is a thin wrapper kept for backwards compat with
@@ -666,14 +730,7 @@ static ExprResult parse_call(Compiler *c, Token fn, int nres) {
   int argstart = (peek(c).kind == T_OP && peek(c).op == LOP_RPAREN) ? -1 : 0;
 
   if (fn.kind == T_NAME) {
-    int localreg = find_local(c, fn.name);
-    if (localreg >= 0)
-      cg_emit(cg, MAKE_ABC(OP_MOVE, reg, localreg, 0));
-    else {
-      T_String *ns = intern_string(c->L, fn.name, (unsigned int)strlen(fn.name));
-      int ci = cg_const_str(cg, ns);
-      cg_emit(cg, MAKE_ABx(OP_GETG, reg, ci));
-    }
+    emit_load_name(c, fn.name, reg);
   }
 
   int narg = 0;
@@ -688,9 +745,12 @@ static ExprResult parse_call(Compiler *c, Token fn, int nres) {
   }
   match_op(c, LOP_RPAREN);
 
-  int emit_nres = (nres > 0) ? 1 : 0;
+  int emit_nres = (nres > 0) ? nres : 0;
+  int pc = cg->size;
   cg_emit(cg, MAKE_ABC(OP_CALL, reg, narg, emit_nres));
-  return (ExprResult){reg};
+  /* callpc1 lets a multi-assignment widen this call (see parse_list) */
+  ExprResult r = {reg, pc + 1};
+  return r;
 }
 
 static ExprResult parse_table(Compiler *c) {
@@ -717,15 +777,9 @@ static ExprResult parse_table(Compiler *c) {
         cg_emit(cg, MAKE_ABC(OP_SETTAB, keyreg, reg, v.reg));
       } else {
         /* positional value that happened to be a name reference */
-        int localreg = find_local(c, nm.name);
         int keyreg = fresh_reg(c);
         int vreg = fresh_reg(c);
-        if (localreg >= 0)
-          cg_emit(cg, MAKE_ABC(OP_MOVE, vreg, localreg, 0));
-        else {
-          int ci = cg_const_str(cg, intern_string(c->L, nm.name, (unsigned int)nmlen));
-          cg_emit(cg, MAKE_ABx(OP_GETG, vreg, ci));
-        }
+        emit_load_name(c, nm.name, vreg);
         int ci2 = cg_const_num(cg, (double)idx);
         cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg, ci2));
         cg_emit(cg, MAKE_ABC(OP_SETTAB, keyreg, reg, vreg));
@@ -743,7 +797,7 @@ static ExprResult parse_table(Compiler *c) {
     match_op(c, LOP_COMMA);
   }
   match_op(c, LOP_RBRACE);
-  return (ExprResult){reg};
+  return (ExprResult){reg, 0};
 }
 
 /* Recycle the temp pool back to just past the persistent local region.
@@ -759,6 +813,102 @@ static ExprResult parse_table(Compiler *c) {
  * inside a loop body keeps its register across iterations. */
 static void recycle_temps(Compiler *c) {
   c->freereg = c->nlocals + 1;
+}
+
+/* ---------------- function compilation ----------------
+ * Compiles ONE function body into its own Proto.  The enclosing
+ * Compiler is snapshotted and restored around the body so register /
+ * scope state never leak across functions.  The body itself is emitted
+ * into a FRESH CodeGen; the caller emits JMP-over-body + OP_CLOSURE.
+ * Parameters are bound as locals at R(1..numparams) (R(0)=callee). */
+static Proto *compile_function_body(Compiler *c, const char *name) {
+  Compiler inner;
+  memset(&inner, 0, sizeof(inner));
+  inner.L = c->L;
+  inner.lx = c->lx;
+  inner.buf[0] = c->buf[0];
+  inner.buf[1] = c->buf[1];
+  inner.has = c->has;
+  /* Names not local to the body resolve through the enclosing compiler
+   * (which is NOT otherwise touched while the body is parsed; upvalue
+   * descriptors added to it by resolve_upval are exactly what we want). */
+  inner.outer = c;
+  cg_init(&inner.cg);
+  inner.stop2 = -1;
+  inner.stop3 = -1;
+  /* R(0) = callee placeholder; locals start at 1 (R(0) is NOT a local). */
+  inner.nlocals = 1;
+  push_scope(&inner);
+  inner.stack[inner.nscope - 1].nextreg = 1;
+  inner.freereg = 1;   /* temps start above R(0) */
+  /* parameter list */
+  if (match_op(&inner, LOP_LPAREN)) {
+    while (!match_op(&inner, LOP_RPAREN)) {
+      Token p = peek(&inner);
+      if (p.kind != T_NAME) break;
+      advance(&inner);
+      int r = inner.nlocals++;
+      if (inner.freereg < r + 1) inner.freereg = r + 1;
+      inner.stack[inner.nscope - 1].nextreg = r + 1;
+      declare_local(&inner, p.name, r);
+      inner.numparams++;
+      match_op(&inner, LOP_COMMA);
+    }
+  }
+  parse_block(&inner, T_END);
+  match(&inner, T_END);   /* consume the closing `end` */
+  /* implicit return 0 */
+  cg_emit(&inner.cg, MAKE_ABC(OP_RETURN, 0, 0, 0));
+  /* build the prototype */
+  Proto *proto = (Proto *)calloc(1, sizeof(Proto));
+  proto->name = name ? name : "";
+  proto->code = inner.cg.data;
+  proto->ncode = inner.cg.size;
+  proto->k = inner.cg.consts;
+  proto->nconst = inner.cg.nconsts;
+  proto->numparams = inner.numparams;
+  proto->protos = inner.protos;
+  proto->nprotos = inner.nprotos;
+  proto->nupvals = inner.nup;
+  proto->up_instack = inner.upinst;
+  proto->up_idx = inner.upidx;
+  /* restore the enclosing compiler, advancing its lexer/lookahead */
+  c->lx = inner.lx;
+  c->buf[0] = inner.buf[0];
+  c->buf[1] = inner.buf[1];
+  c->has = inner.has;
+  return proto;
+}
+
+static int parse_function_expr(Compiler *c);
+
+/* Register a nested prototype in the CURRENT function; returns its
+ * OP_CLOSURE index. */
+static int add_proto(Compiler *c, Proto *p) {
+  if (c->nprotos >= c->protocap) {
+    c->protocap = c->protocap ? c->protocap * 2 : 8;
+    c->protos = (Proto **)realloc(c->protos, sizeof(Proto *) * c->protocap);
+  }
+  c->protos[c->nprotos] = p;
+  return c->nprotos++;
+}
+
+/* Compile a function expression body (the `function` keyword has just
+ * been consumed, the parameter list may follow).  Emits:
+ *   JMP end
+ *   <body>                 (in the child's CodeGen)
+ *   end: OP_CLOSURE dst, childproto
+ * and returns the register. */
+static int parse_function_expr(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  /* The body lives in its own Proto/CodeGen, so nothing is emitted
+   * inline here except the OP_CLOSURE. */
+  Proto *child = compile_function_body(c, "");
+  int idx = add_proto(c, child);
+  int reg = fresh_reg(c);
+  /* OP_CLOSURE is ABx: bit 16.. selects the nested prototype */
+  cg_emit(cg, MAKE_ABx(OP_CLOSURE, reg, idx));
+  return reg;
 }
 
 /* Universal-mode helpers (see the comment above the declarations). */
@@ -809,7 +959,7 @@ static void parse_let(Compiler *c) {
     }
   } else {
     for (int i = 0; i < nvars; i++)
-      cg_emit(cg, MAKE_ABC(OP_NIL, s->vars[i].reg, 1, 0));
+      cg_emit(cg, MAKE_ABC(OP_NIL, s->vars[i].reg, 0, 0));
   }
   free(names);
 }
@@ -824,22 +974,14 @@ static void parse_let(Compiler *c) {
  * calling it via `OP_CALL` is not fully supported yet.  Use `fn` for
  * its syntax sugar; invoke the function via the `go`/`goroutine`
  * sugar or a C-side helper until nested closures land (follow-up). */
+/* `fn name(args) ... end` — same as `function name(...)`: stores into an
+ * existing local/upvalue of that name if one is visible, else a global. */
+static int parse_function_expr(Compiler *c);
 static void parse_fn(Compiler *c) {
-  CodeGen *cg = &c->cg;
   Token nm = advance(c);
-  if (match_op(c, LOP_LPAREN)) {
-    while (!match_op(c, LOP_RPAREN)) {
-      if (peek(c).kind == T_NAME) advance(c);
-      else break;
-      match_op(c, LOP_COMMA);
-    }
-  }
-  int reg = fresh_reg(c);
-  parse_block(c, T_END);
-  cg_emit(cg, MAKE_ABC(OP_CLOSURE, reg, 0, 0));
-  T_String *ns = intern_string(c->L, nm.name, (unsigned int)strlen(nm.name));
-  int ci = cg_const_str(cg, ns);
-  cg_emit(cg, MAKE_ABC(OP_SETG, ci, 0, reg));
+  if (nm.kind != T_NAME || !nm.name) return;
+  int reg = parse_function_expr(c);
+  emit_store_name(c, nm.name, reg);
 }
 
 /* `match subject { pattern => expr, ... [ _ => default ] }`
@@ -864,54 +1006,47 @@ static ExprResult parse_match_atom(Compiler *c) {
       int reg = fresh_reg(c);
       int ci = cg_const_num(cg, t.num);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_STRING: {
       advance(c);
       int reg = fresh_reg(c);
       int ci = cg_const_str(cg, t.str);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_TRUE: {
       advance(c);
       int reg = fresh_reg(c);
       int ci = cg_const_bool(cg, 1);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_FALSE: {
       advance(c);
       int reg = fresh_reg(c);
       int ci = cg_const_bool(cg, 0);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg};
+      return (ExprResult){reg, 0};
     }
     case T_NIL: {
       advance(c);
       int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_NIL, reg, 1, 0));
-      return (ExprResult){reg};
+      cg_emit(cg, MAKE_ABC(OP_NIL, reg, 0, 0));
+      return (ExprResult){reg, 0};
     }
     case T_NAME: {
       Token nm = advance(c);
-      int localreg = find_local(c, nm.name);
       int reg = fresh_reg(c);
-      if (localreg >= 0)
-        cg_emit(cg, MAKE_ABC(OP_MOVE, reg, localreg, 0));
-      else {
-        T_String *ns = intern_string(c->L, nm.name, (unsigned int)strlen(nm.name));
-        int ci = cg_const_str(cg, ns);
-        cg_emit(cg, MAKE_ABx(OP_GETG, reg, ci));
-      }
-      return (ExprResult){reg};
+      emit_load_name(c, nm.name, reg);
+      return (ExprResult){reg, 0};
     }
     default:
       /* Unknown subject: consume one token, yield nil. */
       advance(c);
       int reg = fresh_reg(c);
-      cg_emit(cg, MAKE_ABC(OP_NIL, reg, 1, 0));
-      return (ExprResult){reg};
+      cg_emit(cg, MAKE_ABC(OP_NIL, reg, 0, 0));
+      return (ExprResult){reg, 0};
   }
 }
 static ExprResult parse_match(Compiler *c) {
@@ -943,7 +1078,7 @@ static ExprResult parse_match(Compiler *c) {
     return subj; /* malformed: degrade to the subject expression */
   }
   int resreg = fresh_reg(c);
-  cg_emit(cg, MAKE_ABC(OP_NIL, resreg, 1, 0)); /* default value */
+  cg_emit(cg, MAKE_ABC(OP_NIL, resreg, 0, 0)); /* default value */
   /* BUGFIX: previously each arm's BODY was compiled before its equality
    * test, so every arm body executed unconditionally (all arms printed),
    * and a leading unconditional jump plus a 16-entry exit-jump cap made
@@ -993,7 +1128,7 @@ static ExprResult parse_match(Compiler *c) {
   for (int i = 0; i < njmpout; i++)
     cg_patch_rel(cg, jmpout[i], end);   /* each matched arm exits the match */
   free(jmpout);
-  return (ExprResult){resreg};
+  return (ExprResult){resreg, 0};
 }
 
 /* A block variant that stops at ANY of three delimiters.  The old
@@ -1053,61 +1188,67 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
     recycle_temps(c);
 
     if (match(c, T_LOCAL)) {
-      int nvars = 0;
-      char **names = (char **)malloc(sizeof(char *) * 8);
+      /* `local function name(...)`: declare FIRST so the body can call
+       * itself recursively (the name resolves as an upvalue). */
+      if (match(c, T_FUNCTION)) {
+        Token fnm = advance(c);
+        if (fnm.kind == T_NAME && fnm.name) {
+          int lr = c->nlocals++;
+          if (c->freereg < lr + 1) c->freereg = lr + 1;
+          declare_local(c, fnm.name, lr);
+          int reg = parse_function_expr(c);
+          cg_emit(cg, MAKE_ABC(OP_MOVE, lr, reg, 0));
+        }
+        match_op(c, LOP_SEMI);
+        continue;
+      }
+      int nvars = 0, namecap = 8;
+      char **names = (char **)malloc(sizeof(char *) * namecap);
       Token nm = peek(c);
       while (nm.kind == T_NAME) {
-        if (nvars >= 8) { advance(c); break; }
+        if (nvars >= namecap) {     /* BUGFIX: was a hard cap of 8 names */
+          namecap *= 2;
+          names = (char **)realloc(names, sizeof(char *) * namecap);
+        }
         names[nvars++] = nm.name;
         advance(c);
-        if (match_op(c, LOP_COMMA)) {
-          nm = peek(c);
-        } else {
-          break;
-        }
+        if (match_op(c, LOP_COMMA)) nm = peek(c);
+        else break;
       }
-      push_scope(c);
-      Scope *s = &c->stack[c->nscope-1];
-      /* Locals occupy fresh slots starting at the *current* temp
-       * high-water mark (c->freereg), then that mark is bumped past
-       * them.  Because the pool is advanced BEFORE we evaluate any RHS,
-       * a later temp can never be allocated into a live local slot
-       * (which is exactly what previously clobbered `local x`). */
+      /* Reserve the slots now (so RHS temps can never alias them) but
+       * DECLARE the names only after the RHS is evaluated: in
+       * `local x = x + 1` the RHS must see the OUTER x (Lua semantics). */
+      int *regs = (int *)malloc(sizeof(int) * (nvars ? nvars : 1));
       for (int i = 0; i < nvars; i++) {
-        /* A local is a PERSISTENT slot in the compact [0..nlocals) region:
-         * claim the next slot by count, then bump the temp high-water
-         * (c->freereg) past it so no later temp can alias the local.
-         * Because temps and locals share one monotonically-increasing
-         * pool, this guarantees "no local lands on a live temp and no
-         * temp lands on a live local".  The temp pool is recycled at
-         * each statement boundary (recycle_temps) so it never climbs
-         * without bound. */
-        int lr = c->nlocals++;
-        if (c->freereg < lr + 1) c->freereg = lr + 1;
-        if (getenv("PFK_TRACE_LOCAL"))
-          fprintf(stderr, "  [LOCAL] declare '%s' at reg %d (nlocals=%d freereg=%d)\n",
-            names[i], lr, c->nlocals, c->freereg);
-        s->nextreg = lr + 1;
-        declare_local(c, names[i], lr);
+        regs[i] = c->nlocals++;
+        if (c->freereg < regs[i] + 1) c->freereg = regs[i] + 1;
       }
-      /* `local a[, b, ...] = expr1[, expr2, ...]`.  Detect the optional
-       * '=' with match_op (peek+advance atomically) so the 2-token
-       * lookahead ring can never leave '=' cached and confuse the RHS
-       * parser.  No-assign form leaves the locals as nil. */
+      int filled = 0;
       if (match_op(c, LOP_ASSIGN)) {
-        for (int i = 0; i < nvars; i++) {
-          if (i > 0) {
-            if (!match_op(c, LOP_COMMA)) break;
-          }
+        for (;;) {
           ExprResult e = parse_expr(c);
-          int lr = s->vars[i].reg;
-          if (e.reg != lr)
-            cg_emit(cg, MAKE_ABC(OP_MOVE, lr, e.reg, 0));
+          int more = match_op(c, LOP_COMMA);
+          if (!more && e.callpc1 && filled < nvars) {
+            /* last expression is a call: widen it to fill the rest */
+            int want = nvars - filled;
+            patch_call_nres(cg, e.callpc1 - 1, want);
+            for (int j = 0; j < want; j++)
+              cg_emit(cg, MAKE_ABC(OP_MOVE, regs[filled + j], e.reg + j, 0));
+            filled = nvars;
+          } else if (filled < nvars) {
+            if (e.reg != regs[filled])
+              cg_emit(cg, MAKE_ABC(OP_MOVE, regs[filled], e.reg, 0));
+            filled++;
+          }
+          if (!more) break;
         }
-      } else {
-        for (int i = 0; i < nvars; i++)
-          cg_emit(cg, MAKE_ABC(OP_NIL, s->vars[i].reg, 1, 0));
       }
+      /* BUGFIX: missing values are nil (was: stale recycled temps) */
+      for (int i = filled; i < nvars; i++)
+        cg_emit(cg, MAKE_ABC(OP_NIL, regs[i], 0, 0));
+      for (int i = 0; i < nvars; i++)
+        declare_local(c, names[i], regs[i]);
+      free(regs);
       free(names);
     }
     else if (match(c, T_IF)) {
@@ -1186,7 +1327,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       ExprResult lo = parse_expr(c);
       match_op(c, LOP_COMMA);
       ExprResult hi = parse_expr(c);
-      ExprResult step = (ExprResult){0};
+      ExprResult step = (ExprResult){0, 0};
       if (match_op(c, LOP_COMMA))
         step = parse_expr(c);
       match(c, T_DO);
@@ -1273,6 +1414,32 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       ExprResult m = parse_match(c);
       (void)m;
     }
+    else if ((peek(c).kind == T_GO || peek(c).kind == T_GOROUTINE) &&
+             peek2(c).kind == T_OP && peek2(c).op == LOP_LPAREN) {
+      /* `go(f, a, b)` / `goroutine(function() ... end)`: call-style spawn.
+       * BUGFIX: this form was never spawned — it only appeared to work
+       * because function bodies used to be compiled INLINE (they ran
+       * synchronously at definition).  Evaluate fn + args into a
+       * contiguous register run and emit OP_GOSPAWN. */
+      advance(c);           /* go / goroutine */
+      advance(c);           /* ( */
+      ExprResult vals[64];
+      int nv = 0;
+      if (!(peek(c).kind == T_OP && peek(c).op == LOP_RPAREN)) {
+        do {
+          ExprResult e = parse_expr(c);
+          if (nv < 64) vals[nv++] = e;
+        } while (match_op(c, LOP_COMMA));
+      }
+      match_op(c, LOP_RPAREN);
+      if (nv > 0) {
+        int fnreg = fresh_reg(c);
+        for (int i = 1; i < nv; i++) fresh_reg(c);
+        for (int i = 0; i < nv; i++)
+          cg_emit(cg, MAKE_ABC(OP_MOVE, fnreg + i, vals[i].reg, 0));
+        cg_emit(cg, MAKE_ABC(OP_GOSPAWN, fnreg, nv - 1, 0));
+      }
+    }
     else if (match(c, T_GOROUTINE)) {
       /* Go-style `goroutine fn(a, b, ...)` sugar: exact alias of `go`
        * (OP_GOSPAWN + lcoro2 pool).  Reuse the `go` parser path. */
@@ -1280,14 +1447,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       if (fnTok.kind == T_NAME) {
         advance(c);
         int fnreg = fresh_reg(c);
-        int localreg = find_local(c, fnTok.name);
-        if (localreg >= 0)
-          cg_emit(cg, MAKE_ABC(OP_MOVE, fnreg, localreg, 0));
-        else {
-          T_String *ns = intern_string(c->L, fnTok.name, (unsigned int)strlen(fnTok.name));
-          int ci = cg_const_str(cg, ns);
-          cg_emit(cg, MAKE_ABx(OP_GETG, fnreg, ci));
-        }
+        emit_load_name(c, fnTok.name, fnreg);
         int narg = 0;
         if (match_op(c, LOP_LPAREN)) {
           while (!match_op(c, LOP_RPAREN)) {
@@ -1337,13 +1497,27 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       cg_emit(cg, MAKE_ABC(OP_CALL, fnreg, narg, 1));
     }
     else if (match(c, T_RETURN)) {
-      if (peek(c).kind == T_EOF || peek(c).kind == T_END ||
-          peek(c).kind == T_ELSE) {
+      Token nt = peek(c);
+      if (nt.kind == T_EOF || nt.kind == T_END || nt.kind == T_ELSE ||
+          nt.kind == T_ELSEIF || nt.kind == T_UNTIL ||
+          (nt.kind == T_OP && nt.op == LOP_SEMI)) {
         cg_emit(cg, MAKE_ABC(OP_RETURN, 0, 0, 0));
       } else {
-        ExprResult e = parse_expr(c);
-        cg_emit(cg, MAKE_ABC(OP_MOVE, 1, e.reg, 0));
-        cg_emit(cg, MAKE_ABC(OP_RETURN, 0, 1, 0));
+        /* BUGFIX: `return a, b` — previously only the first value was
+         * returned and `, b` was misparsed as following statements.
+         * Collect every value into a contiguous run of fresh registers;
+         * OP_RETURN A,B moves R(A..A+B-1) down to the caller's slot. */
+        ExprResult vals[64];
+        int nv = 0;
+        do {
+          ExprResult e = parse_expr(c);
+          if (nv < 64) vals[nv++] = e;
+        } while (match_op(c, LOP_COMMA));
+        int first = fresh_reg(c);
+        for (int i = 1; i < nv; i++) fresh_reg(c);
+        for (int i = 0; i < nv; i++)
+          cg_emit(cg, MAKE_ABC(OP_MOVE, first + i, vals[i].reg, 0));
+        cg_emit(cg, MAKE_ABC(OP_RETURN, first, nv, 0));
       }
     }
     else if (match(c, T_BREAK)) {
@@ -1357,14 +1531,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
         advance(c); /* consume fn name */
         /* optional dotted chain: worker.sub */
         int fnreg = fresh_reg(c);
-        int localreg = find_local(c, fnTok.name);
-        if (localreg >= 0)
-          cg_emit(cg, MAKE_ABC(OP_MOVE, fnreg, localreg, 0));
-        else {
-          T_String *ns = intern_string(c->L, fnTok.name, (unsigned int)strlen(fnTok.name));
-          int ci = cg_const_str(cg, ns);
-          cg_emit(cg, MAKE_ABx(OP_GETG, fnreg, ci));
-        }
+        emit_load_name(c, fnTok.name, fnreg);
         while (match_op(c, LOP_DOT)) {
           Token fld = advance(c);
           int r = fresh_reg(c);
@@ -1404,14 +1571,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
         if (nm.kind != T_NAME) { parse_expr(c); }
         else {
           int fnreg = fresh_reg(c);
-          int localreg = find_local(c, nm.name);
-          if (localreg >= 0)
-            cg_emit(cg, MAKE_ABC(OP_MOVE, fnreg, localreg, 0));
-          else {
-            T_String *ns = intern_string(c->L, nm.name, (unsigned int)strlen(nm.name));
-            int ci = cg_const_str(cg, ns);
-            cg_emit(cg, MAKE_ABx(OP_GETG, fnreg, ci));
-          }
+          emit_load_name(c, nm.name, fnreg);
           int narg = 0;
           while (match_op(c, LOP_COMMA)) {
             ExprResult a = parse_expr(c);
@@ -1429,36 +1589,42 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       }
     }
     else if (match(c, T_FUNCTION)) {
+      /* function NAME (params) body end  /  function a.b.c(params) ...
+       * `local function` is handled in the T_LOCAL branch above. */
       Token nm = advance(c);
-      /* `local function`: first token after `function` is the name;
-         otherwise it is a param list `( ... )`. */
-      if (!(peek(c).kind == T_OP && peek(c).op == LOP_LPAREN)) {
-        Token nm2 = advance(c);
-        /* Function local: compact slot + bump temp high-water past it. */
-        int reg_fn = c->nlocals++;
-        if (c->freereg < reg_fn + 1) c->freereg = reg_fn + 1;
-        declare_local(c, nm2.name, reg_fn);
-      }
-      if (match_op(c, LOP_LPAREN)) {
-        while (!match_op(c, LOP_RPAREN)) {
-          if (peek(c).kind == T_NAME) advance(c);
-          else break;
-          match_op(c, LOP_COMMA);
+      if (nm.kind == T_NAME && nm.name) {
+        /* dotted path a.b.c: OP_GETTABLE the prefix, store the last field */
+        int basereg = -1;
+        char *last = nm.name;
+        while (match_op(c, LOP_DOT)) {
+          Token fld = advance(c);
+          if (fld.kind != T_NAME || !fld.name) break;
+          if (basereg < 0) {
+            basereg = fresh_reg(c);
+            emit_load_name(c, last, basereg);
+          }
+          int r = fresh_reg(c);
+          int keyreg = fresh_reg(c);
+          cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg,
+                     cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)))));
+          cg_emit(cg, MAKE_ABC(OP_GETTAB, r, basereg, keyreg));
+          basereg = r;
+          last = fld.name;
         }
-      }
-      int reg = fresh_reg(c);
-      /* store the function in global nm (or local if declared) */
-      if (match_op(c, LOP_ASSIGN)) {
-        cg_emit(cg, MAKE_ABC(OP_CLOSURE, reg, 0, 0));
-        parse_block(c, T_END);
+        int reg = parse_function_expr(c);
+        if (basereg < 0) {
+          /* plain name: local/upvalue if visible, else global */
+          emit_store_name(c, last, reg);
+        } else {
+          int keyreg = fresh_reg(c);
+          cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg,
+                     cg_const_str(cg, intern_string(c->L, last, (unsigned int)strlen(last)))));
+          cg_emit(cg, MAKE_ABC(OP_SETTAB, keyreg, basereg, reg));
+        }
       } else {
-        parse_block(c, T_END);
-        cg_emit(cg, MAKE_ABC(OP_CLOSURE, reg, 0, 0));
-        T_String *ns = intern_string(c->L, nm.name, (unsigned int)strlen(nm.name));
-        int ci = cg_const_str(cg, ns);
-        cg_emit(cg, MAKE_ABC(OP_SETG, ci, 0, reg));
+        /* anonymous `function(...) ... end` as a statement: discard */
+        (void)parse_function_expr(c);
       }
-      (void)reg;
     }
     else {
       /* Statement:
@@ -1486,13 +1652,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
              * field stores never happened and method-call statements
              * like `ch.send(42)` were silently dropped (no OP_CALL). */
             int basereg = fresh_reg(c);
-            if (lreg >= 0)
-              cg_emit(cg, MAKE_ABC(OP_MOVE, basereg, lreg, 0));
-            else {
-              T_String *ns = intern_string(c->L, lhs.name, (unsigned int)strlen(lhs.name));
-              int ci = cg_const_str(cg, ns);
-              cg_emit(cg, MAKE_ABx(OP_GETG, basereg, ci));
-            }
+            emit_load_name(c, lhs.name, basereg);
             while (match_op(c, LOP_DOT)) {
               Token fld = advance(c);
               int keyreg = fresh_reg(c);
@@ -1532,13 +1692,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
           } else {
             advance(c); /* consume '=' */
             ExprResult v = parse_expr(c);
-            if (lreg >= 0)
-              cg_emit(cg, MAKE_ABC(OP_MOVE, lreg, v.reg, 0));
-            else {
-              T_String *ns = intern_string(c->L, lhs.name, (unsigned int)strlen(lhs.name));
-              int ci = cg_const_str(cg, ns);
-              cg_emit(cg, MAKE_ABC(OP_SETG, ci, 0, v.reg));
-            }
+            emit_store_name(c, lhs.name, v.reg);   /* local / upvalue / global */
           }
         } else if (is_call) {
           /* Bare function-call statement: the result is discarded, so
@@ -1547,7 +1701,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
            * which would request a value). */
           Token fnTok = advance(c);
           parse_call(c, fnTok, 0);
-        } else if (lreg >= 0) {
+        } else if (lreg >= 0 || resolve_upval(c, lhs.name) >= 0) {
           /* bare local reference: evaluate as an expression. */
           ExprResult e = parse_expr(c);
           (void)e;
@@ -1571,7 +1725,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
   if (until == T_EOF)
     cg_emit(cg, MAKE_ABC(OP_RETURN, 0, 0, 0));
   (void)my2; (void)my3;
-  return (ExprResult){0};
+  return (ExprResult){0, 0};
 }
 
 /* ================= public entry ================= */
@@ -1598,9 +1752,11 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name) {
  * first usable local register is 0.  The closure at stack[0] is NOT in
  * a register slot; registers are absolute [reg_base .. ].  Locals
  * therefore start at R(0). */
+  /* R(0) holds the chunk closure itself; locals/temps start at R(1). */
+  comp.nlocals = 1;
   push_scope(&comp);
-  comp.stack[comp.nscope-1].nextreg = 0;
-  comp.freereg = 0;   /* temp pool starts at 0; fresh_reg keeps it above locals */
+  comp.stack[comp.nscope-1].nextreg = 1;
+  comp.freereg = 1;
   comp.stop2 = -1;
   comp.stop3 = -1;
   comp.brk = NULL; comp.nbrk = 0; comp.brkcap = 0; comp.loopdepth = 0;
@@ -1631,6 +1787,8 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name) {
   p->ncode = cg->size;
   p->k = cg->consts;
   p->nconst = cg->nconsts;
+  p->protos = comp.protos;
+  p->nprotos = comp.nprotos;
 
   T_Closure *cl = (T_Closure *)malloc(sizeof(T_Closure));
   cl->isC = 0;
