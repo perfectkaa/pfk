@@ -278,6 +278,13 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name);
 int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc);
 int lua_call (lua_State *L, int nargs, int nresults);
 
+/* Error handling (lvm.c).  pfk_throw unwinds to the innermost pcall
+ * (or the top-level lua_pcall); never returns. */
+void pfk_throw(lua_State *L, const TValue *err) __attribute__((noreturn));
+void pfk_throw_msg(lua_State *L, const char *msg) __attribute__((noreturn));
+/* Protected call of staged f (stack[0]) with args stack[1..nargs]. */
+int pfk_pcall_staged(lua_State *L, int nargs);
+
 /* Goroutine spawn helper (lvm.c): enqueue `fcl` + args (already staged
  * in the C-call staging region) on the shared M:N worker pool.  The
  * pool is created lazily on the first spawn — a program that never

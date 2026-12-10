@@ -147,6 +147,7 @@ typedef struct Compiler {
   Proto **protos; int nprotos; int protocap;   /* nested prototypes */
   char **upnames; unsigned char *upinst; int *upidx; int nup; int upcap;
   int numparams;
+  int implicit_self;   /* next function body gets a leading `self` param */
 } Compiler;
 
 static Token peek(Compiler *c) {
@@ -659,6 +660,35 @@ static ExprResult parse_primary(Compiler *c) {
       advance(c);
       ExprResult e = parse_expr(c);
       match_op(c, LOP_RPAREN);
+      /* `(expr):method(args)` — e.g. ("abc"):upper() */
+      if (peek(c).kind == T_OP && peek(c).op == LOP_COLON &&
+          peek2(c).kind == T_NAME) {
+        advance(c);
+        Token fld = advance(c);
+        int objreg = e.reg;
+        int mreg = fresh_reg(c);
+        int fci = cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)));
+        int keyreg = fresh_reg(c);
+        cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg, fci));
+        cg_emit(cg, MAKE_ABC(OP_GETTAB, mreg, objreg, keyreg));
+        cg_emit(cg, MAKE_ABC(OP_MOVE, mreg + 1, objreg, 0));
+        fresh_reg(c);
+        advance(c); /* '(' */
+        int narg = 1;
+        if (!(peek(c).kind == T_OP && peek(c).op == LOP_RPAREN)) {
+          do {
+            ExprResult a = parse_expr(c);
+            int dest = mreg + 1 + narg;
+            if (a.reg != dest) cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
+            narg++;
+          } while (match_op(c, LOP_COMMA));
+        }
+        match_op(c, LOP_RPAREN);
+        int pc = cg->size;
+        cg_emit(cg, MAKE_ABC(OP_CALL, mreg, narg, 1));
+        return (ExprResult){mreg, pc + 1};
+      }
+      e.callpc1 = 0;  /* (f()) truncates to one value, like Lua */
       return e;
     }
   }
@@ -673,12 +703,45 @@ static ExprResult parse_primary(Compiler *c) {
     Token nx = peek(c);
     if (nx.kind == T_OP && nx.op == LOP_LPAREN)
       return parse_call(c, fn, 1);
+    if (nx.kind == T_OP && nx.op == LOP_COLON) {
+      /* `self:method()` — object is a name.  Handle here; the suffix
+       * loop below would need it loaded into a temp anyway. */
+      advance(c);
+      Token fld = advance(c);
+      int objreg = fresh_reg(c);
+      emit_load_name(c, fn.name, objreg);
+      int mreg = fresh_reg(c);
+      int fci = cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)));
+      int keyreg = fresh_reg(c);
+      cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg, fci));
+      cg_emit(cg, MAKE_ABC(OP_GETTAB, mreg, objreg, keyreg));
+      if (objreg != mreg + 1) cg_emit(cg, MAKE_ABC(OP_MOVE, mreg + 1, objreg, 0));
+      advance(c); /* consume '(' */
+      int narg = 1;
+      if (!(peek(c).kind == T_OP && peek(c).op == LOP_RPAREN)) {
+        do {
+          ExprResult a = parse_expr(c);
+          int dest = mreg + 1 + narg;
+          if (a.reg != dest) cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
+          narg++;
+        } while (match_op(c, LOP_COMMA));
+      }
+      match_op(c, LOP_RPAREN);
+      int pc = cg->size;
+      cg_emit(cg, MAKE_ABC(OP_CALL, mreg, narg, 1));
+      return (ExprResult){mreg, pc + 1};
+    }
 
     /* Plain reference (no call): load the local or global into a fresh
      * temp reg so binary operators have a dedicated source slot. */
     int reg = fresh_reg(c);
     emit_load_name(c, fn.name, reg);
-    /* suffix chain: .name or [expr] — applied to a plain reference */
+    /* suffix chain: .name / [expr] / :name(args) — applied to a plain
+     * reference.  BUGFIX: method calls `obj:m()` never parsed: the
+     * colon was rejected by accept_colon_or_then in enclosing parsers
+     * (e.g. `if` consumed it as a separator), so `o:get()` became
+     * `o` (then `get()` looked up a nil global).  Now: obj:m(args)
+     * == OP_GETTAB(obj,"m") with obj as hidden argument 1. */
     for (;;) {
       Token s = peek(c);
       if (s.kind == T_OP && s.op == LOP_DOT) {
@@ -697,6 +760,30 @@ static ExprResult parse_primary(Compiler *c) {
         int r = fresh_reg(c);
         cg_emit(cg, MAKE_ABC(OP_GETTAB, r, reg, idx.reg));
         reg = r;
+      } else if (s.kind == T_OP && s.op == LOP_COLON) {
+        advance(c);
+        Token fld = advance(c);
+        int mreg = fresh_reg(c);
+        int fci = cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)));
+        int keyreg = fresh_reg(c);
+        cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg, fci));
+        cg_emit(cg, MAKE_ABC(OP_GETTAB, mreg, reg, keyreg));
+        /* self goes to mreg+1 */
+        if (reg != mreg + 1) cg_emit(cg, MAKE_ABC(OP_MOVE, mreg + 1, reg, 0));
+        advance(c); /* consume '(' */
+        int narg = 1;
+        if (!(peek(c).kind == T_OP && peek(c).op == LOP_RPAREN)) {
+          do {
+            ExprResult a = parse_expr(c);
+            int dest = mreg + 1 + narg;
+            if (a.reg != dest) cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
+            narg++;
+          } while (match_op(c, LOP_COMMA));
+        }
+        match_op(c, LOP_RPAREN);
+        int pc = cg->size;
+        cg_emit(cg, MAKE_ABC(OP_CALL, mreg, narg, 1));
+        return (ExprResult){mreg, pc + 1};
       } else break;
     }
     /* Trailing call on a suffix chain: `math.abs(-5)` — after resolving the
@@ -770,6 +857,56 @@ static ExprResult parse_call(Compiler *c, Token fn, int nres) {
   cg_emit(cg, MAKE_ABC(OP_CALL, reg, narg, emit_nres));
   /* callpc1 lets a multi-assignment widen this call (see parse_list) */
   ExprResult r = {reg, pc + 1};
+  /* FEATURE: suffixes on a call result: f(x):m(), f(x).field, f(x)[k] */
+  for (;;) {
+    Token s = peek(c);
+    if (s.kind != T_OP) break;
+    if (s.op == LOP_DOT && peek2(c).kind == T_NAME) {
+      if (r.callpc1) patch_call_nres(cg, r.callpc1 - 1, 1);
+      advance(c);
+      Token fld = advance(c);
+      int nr = fresh_reg(c);
+      int keyreg = fresh_reg(c);
+      cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg,
+              cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)))));
+      cg_emit(cg, MAKE_ABC(OP_GETTAB, nr, r.reg, keyreg));
+      r = (ExprResult){nr, 0};
+    } else if (s.op == LOP_LBRACK) {
+      if (r.callpc1) patch_call_nres(cg, r.callpc1 - 1, 1);
+      advance(c);
+      ExprResult idx = parse_expr(c);
+      match_op(c, LOP_RBRACK);
+      int nr = fresh_reg(c);
+      cg_emit(cg, MAKE_ABC(OP_GETTAB, nr, r.reg, idx.reg));
+      r = (ExprResult){nr, 0};
+    } else if (s.op == LOP_COLON && peek2(c).kind == T_NAME) {
+      if (r.callpc1) patch_call_nres(cg, r.callpc1 - 1, 1);
+      advance(c);
+      Token fld = advance(c);
+      int objreg = r.reg;
+      int mreg = fresh_reg(c);
+      int keyreg = fresh_reg(c);
+      cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg,
+              cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)))));
+      cg_emit(cg, MAKE_ABC(OP_GETTAB, mreg, objreg, keyreg));
+      cg_emit(cg, MAKE_ABC(OP_MOVE, mreg + 1, objreg, 0));
+      if (!(peek(c).kind == T_OP && peek(c).op == LOP_LPAREN)) { r = (ExprResult){mreg, 0}; break; }
+      advance(c);
+      int na = 1;
+      if (!(peek(c).kind == T_OP && peek(c).op == LOP_RPAREN)) {
+        do {
+          ExprResult a = parse_expr(c);
+          int dest = mreg + 1 + na;
+          if (a.reg != dest) cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
+          na++;
+        } while (match_op(c, LOP_COMMA));
+      }
+      match_op(c, LOP_RPAREN);
+      int pc2 = cg->size;
+      cg_emit(cg, MAKE_ABC(OP_CALL, mreg, na, 1));
+      r = (ExprResult){mreg, pc2 + 1};
+    } else break;
+  }
   return r;
 }
 
@@ -861,6 +998,15 @@ static Proto *compile_function_body(Compiler *c, const char *name) {
   push_scope(&inner);
   inner.stack[inner.nscope - 1].nextreg = 1;
   inner.freereg = 1;   /* temps start above R(0) */
+  /* `function obj:m(...)` — implicit first parameter `self` */
+  if (c->implicit_self) {
+    c->implicit_self = 0;
+    int r = inner.nlocals++;
+    if (inner.freereg < r + 1) inner.freereg = r + 1;
+    inner.stack[inner.nscope - 1].nextreg = r + 1;
+    declare_local(&inner, "self", r);
+    inner.numparams++;
+  }
   /* parameter list */
   if (match_op(&inner, LOP_LPAREN)) {
     while (!match_op(&inner, LOP_RPAREN)) {
@@ -1701,22 +1847,34 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
         /* dotted path a.b.c: OP_GETTABLE the prefix, store the last field */
         int basereg = -1;
         char *last = nm.name;
-        while (match_op(c, LOP_DOT)) {
+        /* BUGFIX: the loop indexed with the NEW field, descending one
+         * level too deep: `function o.get()` stored into o.get.get
+         * (i.e. into nil) so methods were never defined.  basereg must
+         * hold the CONTAINER of `last`.  Also supports `function o:m()`
+         * which adds an implicit `self` parameter. */
+        int is_method = 0;
+        for (;;) {
+          int dot = match_op(c, LOP_DOT);
+          if (!dot) { if (match_op(c, LOP_COLON)) is_method = 1; else break; }
           Token fld = advance(c);
           if (fld.kind != T_NAME || !fld.name) break;
           if (basereg < 0) {
             basereg = fresh_reg(c);
             emit_load_name(c, last, basereg);
+          } else {
+            int r = fresh_reg(c);
+            int keyreg = fresh_reg(c);
+            cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg,
+                       cg_const_str(cg, intern_string(c->L, last, (unsigned int)strlen(last)))));
+            cg_emit(cg, MAKE_ABC(OP_GETTAB, r, basereg, keyreg));
+            basereg = r;
           }
-          int r = fresh_reg(c);
-          int keyreg = fresh_reg(c);
-          cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg,
-                     cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)))));
-          cg_emit(cg, MAKE_ABC(OP_GETTAB, r, basereg, keyreg));
-          basereg = r;
           last = fld.name;
+          if (is_method) break;
         }
+        c->implicit_self = is_method;
         int reg = parse_function_expr(c);
+        c->implicit_self = 0;
         if (basereg < 0) {
           /* plain name: local/upvalue if visible, else global */
           emit_store_name(c, last, reg);

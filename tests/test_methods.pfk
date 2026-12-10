@@ -1,0 +1,39 @@
+-- methods: function a.b(), function a:b(), obj:m(), string methods
+local fails = 0
+local function check(name, got, want)
+  if got == want then print("ok   " .. name)
+  else print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want)); fails = fails + 1 end
+end
+
+local o = {n = 5}
+function o.get(self) return self.n end
+check("dotted fn def", o.get(o), 5)
+check("colon call", o:get(), 5)
+
+function o:add(x) self.n = self.n + x; return self.n end
+check("colon def", o:add(3), 8)
+check("state kept", o.n, 8)
+
+local a = {b = {}}
+function a.b.c() return "deep" end
+check("deep path", a.b.c(), "deep")
+
+local Counter = {}
+function Counter.new(start)
+  local obj = {v = start}
+  function obj:inc() self.v = self.v + 1; return self end
+  function obj:get() return self.v end
+  return obj
+end
+local cc = Counter.new(10)
+cc:inc()
+cc:inc()
+check("object", cc:get(), 12)
+
+local s = "Hello"
+check("str method upper", s:upper(), "HELLO")
+check("str method len", s:len(), 5)
+check("str method sub", s:sub(2, 3), "el")
+check("str literal method", ("abc"):upper(), "ABC")
+
+if fails == 0 then print("ALL METHODS OK") else print(fails .. " FAILURES") end

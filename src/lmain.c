@@ -63,7 +63,10 @@ static int dostring(lua_State *L, const char *src, size_t len, const char *name)
   if (status)
     return status;               /* compile error: message is already on top */
   int nret = lua_pcall(L, 0, 0, 0);
-  (void)nret;
+  /* BUGFIX: a runtime error was silently swallowed (exit 0).  Surface
+   * it on the stack top like a compile error so callers exit non-zero. */
+  if (nret != 0)
+    return 1;
   return 0;
 }
 

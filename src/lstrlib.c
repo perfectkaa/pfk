@@ -93,17 +93,35 @@ static int s_sub(lua_State *L) {
 }
 
 /* byte(s [, i [, j]]) */
+/* byte(s [, i [, j]]) — BUGFIX: wrote EVERY byte of s into the stack
+ * (overwriting s itself mid-loop -> segfault, and unbounded writes past
+ * the stack for long strings); i/j were ignored.  Lua default: i=1, j=i. */
 static int s_byte(lua_State *L) {
-  StkId s = stack(L);
+  int nargs = top(L);
+  TValue sv = stack(L)[0];
+  TValue iv = stack(L)[1], jv = stack(L)[2];
   top(L) = 0;
-  if (s->tag != LUA_TSTRING) {
-    setnvalue(stack(L), 0);
-    return 1;
+  if (nargs < 1 || sv.tag != LUA_TSTRING) return 0;
+  T_String *str = sv.u.s;
+  int slen = (int)str->len;
+  int i = (nargs >= 2 && iv.tag == LUA_TNUMBER) ? (int)iv.u.n : 1;
+  int j = (nargs >= 3 && jv.tag == LUA_TNUMBER) ? (int)jv.u.n : i;
+  if (i < 0) i = slen + i + 1;
+  if (j < 0) j = slen + j + 1;
+  if (i < 1) i = 1;
+  if (j > slen) j = slen;
+  if (i > j) return 0;
+  int n = j - i + 1;
+  if (n > 4096) n = 4096;
+  if (L->thread.stacksize < n + 1) {
+    TValue *ns = (TValue *)realloc(L->thread.stack, sizeof(TValue) * (size_t)(n + 1));
+    if (!ns) return 0;
+    for (int k = L->thread.stacksize; k < n + 1; k++) setnilvalue(&ns[k]);
+    L->thread.stack = ns;
+    L->thread.stacksize = n + 1;
   }
-  int n = (int)s->u.s->len;
-  for (int i = 0; i < n; i++) {
-    setnvalue(stack(L) + i, (lua_Number)(unsigned char)s->u.s->data[i]);
-  }
+  for (int k = 0; k < n; k++)
+    setnvalue(stack(L) + k, (lua_Number)(unsigned char)str->data[i - 1 + k]);
   top(L) = n;
   return n;
 }

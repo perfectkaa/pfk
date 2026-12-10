@@ -1,0 +1,48 @@
+-- pcall / error / assert / xpcall + runtime-error handling
+local fails = 0
+local function check(name, got, want)
+  if got == want then print("ok   " .. name)
+  else print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want)); fails = fails + 1 end
+end
+
+local a, b = pcall(function(x) return x * 2 end, 21)
+check("pcall ok", a, true)
+check("pcall val", b, 42)
+
+local c, e = pcall(function() error("boom") end)
+check("pcall err flag", c, false)
+check("pcall err msg", e, "boom")
+
+local d, m = pcall(function() local t = nil; return t.x end)
+check("pcall nil index", d, false)
+check("msg nil index", tostring(m):find("nil") ~= nil, true)
+
+local f2, m2 = pcall(function() local g = nil; g() end)
+check("pcall nil call", f2, false)
+check("msg nil call", tostring(m2):find("call") ~= nil, true)
+
+local g, hv = xpcall(function() error("bad") end, function(err) return "handled:" .. err end)
+check("xpcall flag", g, false)
+check("xpcall handler", hv, "handled:bad")
+
+check("assert ok value", assert(7), 7)
+local s1, s2 = assert(1, 2)
+check("assert multi a", s1, 1)
+check("assert multi b", s2, 2)
+
+local z, zm = pcall(function() assert(false, "nope") end)
+check("assert raises", z, false)
+check("assert msg", zm, "nope")
+
+local deep = 0
+local function rec(n)
+  if n == 0 then deep = deep + 1; return end
+  rec(n - 1)
+end
+local q = pcall(rec, 5000)
+check("recursion overflow caught", q, false)
+rec(100)
+check("normal recursion", deep, 1)
+
+print("still alive after errors")
+if fails == 0 then print("ALL PCALL OK") else print(fails .. " FAILURES") end

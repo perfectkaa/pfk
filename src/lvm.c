@@ -26,6 +26,19 @@
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <setjmp.h>
+
+/* ------------------------------------------------------------------
+ * Error unwinding (FEATURE: real pcall/error).
+ * Each protected call pushes a PfkJmp; pfk_throw longjmps to the
+ * innermost one.  g_frame_end tracks the highest stack slot used by
+ * any live Lua frame on this OS thread, so a protected call can run
+ * its callee ABOVE every live frame (never clobbering caller regs).
+ * ------------------------------------------------------------------ */
+typedef struct PfkJmp { jmp_buf b; struct PfkJmp *prev; TValue err; } PfkJmp;
+static __thread PfkJmp *g_errjmp = NULL;
+static __thread int g_frame_end = PFK_CSTAGE + 264;
+static __thread int g_calldepth;   /* defined here so pcall can restore it */
 
 #ifndef LUA_ERRRUN
 #define LUA_ERRRUN 2
@@ -100,6 +113,43 @@ static int signext_sc(int sC) {
 
 /* Forward: recursive Lua call */
 static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresults);
+static void close_upvals(lua_State *L, int level);
+
+/* Render an error value as text (for uncaught errors / messages). */
+static void err_to_text(const TValue *e, char *buf, size_t n) {
+  if (e->tag == LUA_TSTRING) snprintf(buf, n, "%s", e->u.s->data);
+  else if (e->tag == LUA_TNUMBER) snprintf(buf, n, "%.14g", e->u.n);
+  else if (e->tag == LUA_TNIL) snprintf(buf, n, "nil");
+  else if (e->tag == LUA_TBOOLEAN) snprintf(buf, n, "%s", e->u.b ? "true" : "false");
+  else snprintf(buf, n, "(error object is a %s value)",
+                e->tag == LUA_TTABLE ? "table" :
+                e->tag == LUA_TFUNCTION ? "function" : "userdata");
+}
+
+void pfk_throw(lua_State *L, const TValue *err) {
+  if (g_errjmp) {
+    g_errjmp->err = *err;
+    longjmp(g_errjmp->b, 1);
+  }
+  char buf[512];
+  err_to_text(err, buf, sizeof(buf));
+  fflush(stdout);
+  fprintf(stderr, "pfk: %s\n", buf);
+  (void)L;
+  exit(1);
+}
+
+void pfk_throw_msg(lua_State *L, const char *msg) {
+  TValue e;
+  setstrvalue(&e, intern_string(L, msg, (unsigned int)strlen(msg)));
+  pfk_throw(L, &e);
+}
+
+static const char *tname(int tag) {
+  static const char *n[] = {"nil","boolean","userdata","number","string",
+                            "table","function","userdata","thread"};
+  return (tag >= 0 && tag <= 8) ? n[tag] : "?";
+}
 
 /* C call: args in [0..nargs), results in [0..nres).
  * NOTE: kept for the top-level path (lua_pcall) only.  The per-frame
@@ -208,7 +258,92 @@ static int do_call(lua_State *L, T_Closure *fcl, int reg_base, int a, int narg, 
 }
 
 /* Execute the top-level chunk.  The chunk's closure is at stack[0]. */
+static int lua_pcall_raw(lua_State *L, int nargs, int nresults, int errfunc);
 int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc) {
+  /* Top-level protected call: uncaught script errors return
+   * LUA_ERRRUN with the message in L->errbuf (and on the stack top)
+   * instead of being silently ignored. */
+  PfkJmp j;
+  j.prev = g_errjmp;
+  int saved_depth = g_calldepth, saved_end = g_frame_end;
+  T_Closure *saved_cur = L->thread.cur;
+  g_errjmp = &j;
+  if (setjmp(j.b) == 0) {
+    int r = lua_pcall_raw(L, nargs, nresults, errfunc);
+    g_errjmp = j.prev;
+    return r;
+  }
+  g_errjmp = j.prev;
+  g_calldepth = saved_depth;
+  g_frame_end = saved_end;
+  L->thread.cur = saved_cur;
+  close_upvals(L, 0);
+  err_to_text(&j.err, L->errbuf, sizeof(L->errbuf));
+  setstrvalue(&L->thread.stack[PFK_CSTAGE],
+              intern_string(L, L->errbuf, (unsigned int)strlen(L->errbuf)));
+  L->thread.top = PFK_CSTAGE + 1;
+  return LUA_ERRRUN;
+}
+
+/* pcall core used by the `pcall`/`xpcall` builtins.
+ * Input (C staging): stack[0] = f, stack[1..nargs] = args.
+ * Output: stack[0] = true, stack[1..] = results   (returns 1+nres)
+ *      or stack[0] = false, stack[1] = error value (returns 2). */
+int pfk_pcall_staged(lua_State *L, int nargs) {
+  int base = g_frame_end;
+  grow_stack(L, base + nargs + 270);
+  for (int i = nargs; i >= 0; i--)          /* dest > src: reverse copy */
+    L->thread.stack[base + i] = L->thread.stack[i];
+  PfkJmp j;
+  j.prev = g_errjmp;
+  int saved_depth = g_calldepth, saved_end = g_frame_end;
+  T_Closure *saved_cur = L->thread.cur;
+  g_errjmp = &j;
+  if (setjmp(j.b) == 0) {
+    TValue fn = L->thread.stack[base];
+    int nr;
+    if (fn.tag != LUA_TFUNCTION) {
+      char m[96];
+      snprintf(m, sizeof(m), "attempt to call a %s value", tname(fn.tag));
+      pfk_throw_msg(L, m);
+    }
+    T_Closure *cl = fn.u.cl;
+    if (cl->isC) {
+      for (int i = 0; i < nargs; i++)
+        L->thread.stack[i] = L->thread.stack[base + 1 + i];
+      L->thread.top = nargs;
+      L->thread.cur = cl;
+      int saved_end2 = g_frame_end;
+      g_frame_end = base + nargs + 8;     /* nested pcall goes above */
+      nr = cl->u.c.f(L);
+      g_frame_end = saved_end2;
+      L->thread.cur = saved_cur;
+      if (nr < 0) nr = 0;
+      for (int i = 0; i < nr; i++)
+        L->thread.stack[base + i] = L->thread.stack[i];
+    } else {
+      nr = exec_lua(L, cl, base, nargs, -1);
+    }
+    g_errjmp = j.prev;
+    grow_stack(L, nr + 2);
+    for (int i = 0; i < nr; i++)            /* dest < src: forward copy */
+      L->thread.stack[1 + i] = L->thread.stack[base + i];
+    setbvalue(&L->thread.stack[0], 1);
+    L->thread.top = 1 + nr;
+    return 1 + nr;
+  }
+  g_errjmp = j.prev;
+  g_calldepth = saved_depth;
+  g_frame_end = saved_end;
+  L->thread.cur = saved_cur;
+  close_upvals(L, base);
+  setbvalue(&L->thread.stack[0], 0);
+  L->thread.stack[1] = j.err;
+  L->thread.top = 2;
+  return 2;
+}
+
+static int lua_pcall_raw(lua_State *L, int nargs, int nresults, int errfunc) {
   (void)errfunc;
   int base = PFK_CSTAGE;
   TValue *fn = &L->thread.stack[base];
@@ -623,17 +758,18 @@ static T_Closure *snapshot_closure(T_Closure *cl) {
 #ifndef PFK_MAX_CALLDEPTH
 #define PFK_MAX_CALLDEPTH 2500
 #endif
-static __thread int g_calldepth = 0;
-
 static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs);
 static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresults) {
   (void)nresults;
   if (++g_calldepth > PFK_MAX_CALLDEPTH) {
-    fprintf(stderr, "pfk: stack overflow (call depth > %d) — runaway recursion?\n",
-            PFK_MAX_CALLDEPTH);
-    exit(1);
+    g_calldepth--;
+    /* BUGFIX: was exit(1) — now a catchable error */
+    pfk_throw_msg(L, "stack overflow (call depth limit reached)");
   }
+  int saved_end = g_frame_end;
+  if (base + 264 > g_frame_end) g_frame_end = base + 264;
   int r_ = pfk_exec_body(L, cl, base, nargs);
+  g_frame_end = saved_end;
   g_calldepth--;
   return r_;
 }
@@ -838,6 +974,20 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
           TValue val;
           table_get(L, tab->u.tab, key, &val);
           *dst = val;
+        } else if (tab->tag == LUA_TSTRING) {
+          /* FEATURE: string methods — ("x"):upper(), s:sub(1,2).
+           * Strings index the global `string` library (Lua's string
+           * metatable __index). */
+          TValue sk, slib, val;
+          setstrvalue(&sk, intern_string(L, "string", 6));
+          table_get(L, L->gtable, &sk, &slib);
+          if (slib.tag == LUA_TTABLE) table_get(L, slib.u.tab, key, &val);
+          else setnilvalue(&val);
+          L->thread.stack[reg_base + a] = val;
+        } else if (tab->tag == LUA_TNIL) {
+          /* BUGFIX: indexing nil silently yielded nil (hid bugs);
+           * now a catchable error like Lua. */
+          pfk_throw_msg(L, "attempt to index a nil value");
         } else {
           setnilvalue(dst);
         }
@@ -943,8 +1093,11 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
                   a, narg, nres, L->thread.stack[reg_base + a].tag);
         TValue *fnval = &L->thread.stack[reg_base + a];
         if (fnval->tag != LUA_TFUNCTION) {
-          setnilvalue(dst);
-          break;
+          /* BUGFIX: calling a non-function silently produced nil;
+           * now a (catchable) runtime error like Lua. */
+          char m[96];
+          snprintf(m, sizeof(m), "attempt to call a %s value", tname(fnval->tag));
+          pfk_throw_msg(L, m);
         }
         T_Closure *fcl = fnval->u.cl;
         do_call(L, fcl, reg_base, a, narg, nres);

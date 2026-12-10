@@ -316,59 +316,72 @@ static int l_ipairs(lua_State *L) {
  * setjmp-based error unwinding and a call base above the caller's live
  * frame (lua_pcall always runs at PFK_CSTAGE and would clobber the
  * running chunk's registers).  Tracked in docs/USAGE.md. */
+/* FEATURE: real pcall — the stub above is replaced.  Runs f above all
+ * live frames under a setjmp handler (pfk_pcall_staged in lvm.c). */
 static int l_pcall(lua_State *L) {
-  top(L) = 0;
-  setbvalue(res(L, 0), 1);
-  setbvalue(res(L, 1), 1);
-  top(L) = 2;
-  return 2;
+  int n = top(L);
+  if (n < 1) {
+    top(L) = 0;
+    setbvalue(res(L, 0), 0);
+    setstrvalue(res(L, 1), intern_string(L, "bad argument #1 to 'pcall' (value expected)", 43));
+    top(L) = 2;
+    return 2;
+  }
+  return pfk_pcall_staged(L, n - 1);
 }
 
-/* xpcall(f, handler, ...) → ok [, ...] */
+/* xpcall(f, handler, ...) → true, ... | false, handler(err) */
 static int l_xpcall(lua_State *L) {
-  top(L) = 0;
-  setbvalue(res(L, 0), 1);
-  setbvalue(res(L, 1), 1);
-  top(L) = 2;
-  return 2;
+  int n = top(L);
+  if (n < 2) return l_pcall(L);
+  TValue handler = stack(L)[1];
+  /* remove handler from the staged args: f, a1, a2 ... */
+  for (int i = 1; i < n - 1; i++) stack(L)[i] = stack(L)[i + 1];
+  top(L) = n - 1;
+  int r = pfk_pcall_staged(L, n - 2);
+  if (r == 2 && stack(L)[0].tag == LUA_TBOOLEAN && !stack(L)[0].u.b &&
+      handler.tag == LUA_TFUNCTION) {
+    TValue err = stack(L)[1];
+    stack(L)[0] = handler;
+    stack(L)[1] = err;
+    top(L) = 2;
+    int r2 = pfk_pcall_staged(L, 1);
+    TValue hv = (r2 >= 2) ? stack(L)[1] : (TValue){ .tag = LUA_TNIL };
+    top(L) = 0;
+    setbvalue(res(L, 0), 0);
+    *res(L, 1) = hv;
+    top(L) = 2;
+    return 2;
+  }
+  return r;
 }
 
 /* error(msg [, level]) */
+/* BUGFIX: error() just returned its message (execution continued).
+ * It now raises: the value propagates to the nearest pcall, or aborts
+ * the script with "pfk: <msg>" and exit status 1. */
 static int l_error(lua_State *L) {
-  TValue *p = arg(L, 0);
-  char buf[256];
-  if (p && p->tag == LUA_TSTRING)
-    snprintf(buf, sizeof(buf), "%s", p->u.s->data);
-  else if (p && p->tag == LUA_TNUMBER)
-    snprintf(buf, sizeof(buf), "number %g", p->u.n);
-  else if (!p || p->tag == LUA_TNIL)
-    snprintf(buf, sizeof(buf), "nil");
-  else
-    snprintf(buf, sizeof(buf), "%s", lua_typename(L, p->tag));
+  TValue e;
+  if (top(L) >= 1) e = stack(L)[0];
+  else setnilvalue(&e);
   top(L) = 0;
-  setstrvalue(res(L, 0), intern_string(L, buf, (unsigned int)strlen(buf)));
-  top(L) = 1;
-  return 1;
+  pfk_throw(L, &e);
 }
 
-/* assert(v [, msg]) */
+/* BUGFIX: assert(false, msg) returned (nil, msg) and kept going.
+ * Lua semantics: return all args on success, raise msg on failure. */
 static int l_assert(lua_State *L) {
+  int n = top(L);
   TValue *p = arg(L, 0);
-  if (p && !isfalse(p)) {
+  if (p && !isfalse(p))
+    return n;                 /* args already in [0..n) */
+  if (n >= 2) {
+    TValue m = stack(L)[1];
     top(L) = 0;
-    return 0;
+    pfk_throw(L, &m);
   }
   top(L) = 0;
-  setnilvalue(res(L, 0));
-  if (p && p->tag == LUA_TSTRING) {
-    setstrvalue(res(L, 1), p->u.s);
-  } else {
-    char buf[128];
-    snprintf(buf, sizeof(buf), "assertion failed");
-    setstrvalue(res(L, 1), intern_string(L, buf, (unsigned int)strlen(buf)));
-  }
-  top(L) = 2;
-  return 2;
+  pfk_throw_msg(L, "assertion failed!");
 }
 
 /* select(op, ...) */
