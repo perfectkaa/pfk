@@ -1,0 +1,29 @@
+-- operators & conversions regressions
+local fails = 0
+local function check(name, got, want)
+  if got == want then print("ok   " .. name)
+  else print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want)); fails = fails + 1 end
+end
+
+check("idiv", 7 // 2, 3)
+check("idiv neg", -7 // 2, -4)
+check("idiv float", 7.5 // 2, 3)
+check("mod neg", -7 % 3, 2)
+check("div by zero inf", tostring(1 / 0), "inf")
+check("str lt", "a" < "b", true)
+check("str gt", "b" < "a", false)
+check("str le", "abc" <= "abc", true)
+check("str prefix", "ab" < "abc", true)
+check("tonumber ok", tonumber("42"), 42)
+check("tonumber float", tonumber("3.5"), 3.5)
+check("tonumber bad", tonumber("abc"), nil)
+check("tonumber ws", tonumber(" 7 "), 7)
+check("tonumber partial", tonumber("12abc"), nil)
+local x, y = string.find("hello", "ll")
+check("find start", x, 3)
+check("find end", y, 4)
+check("next empty", next({}), nil)
+local k, v = next({ 9 })
+check("next first", v, 9)
+
+if fails == 0 then print("ALL OPS OK") else print(fails .. " FAILURES") end

@@ -756,7 +756,8 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
           case OP_ADD: res = av + bv; break;
           case OP_SUB: res = av - bv; break;
           case OP_MUL: res = av * bv; break;
-          case OP_DIV: res = (bv == 0) ? 0 : av / bv; break;
+          /* BUGFIX: x/0 returned 0; IEEE semantics like Lua (inf / nan) */
+          case OP_DIV: res = av / bv; break;
           case OP_MOD: {
             res = fmod(av, bv);
             if (res != 0 && ((res < 0) != (bv < 0))) res += bv;
@@ -784,25 +785,31 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
         switch (op) {
           case OP_EQ:  res = values_equal(l, r); break;
           case OP_NE:  res = !values_equal(l, r); break;
-          case OP_LT: {
-            double a2 = l->tag == LUA_TNUMBER ? l->u.n : 0;
-            double b2 = r->tag == LUA_TNUMBER ? r->u.n : 0;
-            res = a2 < b2; break;
-          }
-          case OP_LE: {
-            double a2 = l->tag == LUA_TNUMBER ? l->u.n : 0;
-            double b2 = r->tag == LUA_TNUMBER ? r->u.n : 0;
-            res = a2 <= b2; break;
-          }
-          case OP_GT: {
-            double a2 = l->tag == LUA_TNUMBER ? l->u.n : 0;
-            double b2 = r->tag == LUA_TNUMBER ? r->u.n : 0;
-            res = a2 > b2; break;
-          }
-          case OP_GE: {
-            double a2 = l->tag == LUA_TNUMBER ? l->u.n : 0;
-            double b2 = r->tag == LUA_TNUMBER ? r->u.n : 0;
-            res = a2 >= b2; break;
+          default: {
+            /* BUGFIX: strings compared as 0 vs 0 ("a" < "b" was false).
+             * Strings now compare lexicographically (byte-wise, like Lua). */
+            int cmp;
+            if (l->tag == LUA_TSTRING && r->tag == LUA_TSTRING) {
+              size_t la = l->u.s->len, lb = r->u.s->len;
+              int m = memcmp(l->u.s->data, r->u.s->data, la < lb ? la : lb);
+              cmp = m ? m : (la < lb ? -1 : (la > lb ? 1 : 0));
+              switch (op) {
+                case OP_LT: res = cmp < 0; break;
+                case OP_LE: res = cmp <= 0; break;
+                case OP_GT: res = cmp > 0; break;
+                default:    res = cmp >= 0; break;
+              }
+            } else {
+              double a2 = l->tag == LUA_TNUMBER ? l->u.n : 0;
+              double b2 = r->tag == LUA_TNUMBER ? r->u.n : 0;
+              switch (op) {
+                case OP_LT: res = a2 < b2; break;
+                case OP_LE: res = a2 <= b2; break;
+                case OP_GT: res = a2 > b2; break;
+                default:    res = a2 >= b2; break;
+              }
+            }
+            break;
           }
         }
         setbvalue(dst, res);

@@ -164,9 +164,20 @@ static int l_tonumber(lua_State *L) {
   double v;
   if (p && p->tag == LUA_TNUMBER)
     v = p->u.n;
-  else if (p && p->tag == LUA_TSTRING)
-    v = strtod(p->u.s->data, NULL);
-  else {
+  else if (p && p->tag == LUA_TSTRING) {
+    /* BUGFIX: non-numeric strings returned 0; Lua returns nil.
+     * Accept surrounding whitespace only. */
+    const char *s = p->u.s->data;
+    char *end = NULL;
+    v = strtod(s, &end);
+    while (end && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) end++;
+    if (end == s || !end || *end != 0) {
+      top(L) = 0;
+      setnilvalue(res(L, 0));
+      top(L) = 1;
+      return 1;
+    }
+  } else {
     top(L) = 0;
     return 0;
   }
@@ -176,36 +187,125 @@ static int l_tonumber(lua_State *L) {
   return 1;
 }
 
+/* BUGFIX: pairs/ipairs returned the TABLE itself as the iterator, so
+ * `for k,v in pairs(t)` could never iterate.  They now return real C
+ * iterator functions (next / ipairs_aux) like Lua. */
+static int key_eq(const TValue *a, const TValue *b) {
+  if (a->tag != b->tag) return 0;
+  switch (a->tag) {
+    case LUA_TNIL: return 1;
+    case LUA_TNUMBER: return a->u.n == b->u.n;
+    case LUA_TBOOLEAN: return a->u.b == b->u.b;
+    case LUA_TSTRING:
+      return a->u.s == b->u.s ||
+             (a->u.s->len == b->u.s->len &&
+              memcmp(a->u.s->data, b->u.s->data, a->u.s->len) == 0);
+    default: return a->u.tab == b->u.tab; /* pointer identity */
+  }
+}
+
+/* next(t [, k]) → k2, v2  |  nil */
+static int l_next(lua_State *L) {
+  int nargs = top(L);
+  TValue tv = stack(L)[0];
+  TValue key; setnilvalue(&key);
+  if (nargs >= 2) key = stack(L)[1];
+  top(L) = 0;
+  if (tv.tag != LUA_TTABLE || !tv.u.tab) {
+    setnilvalue(res(L, 0)); top(L) = 1; return 1;
+  }
+  T_Table *t = tv.u.tab;
+  TValue rk, rv;
+  int ok = 0;
+  pthread_mutex_lock(&pfk_shared_state_lock);
+  int pos = 0;            /* linear position: [0,nasize) array, then hash */
+  if (key.tag != LUA_TNIL) {
+    pos = -1;
+    if (key.tag == LUA_TNUMBER) {
+      double d = key.u.n;
+      if (d >= 1 && d <= t->nasize && d == (double)(int)d &&
+          t->array[(int)d - 1].tag != LUA_TNIL)
+        pos = (int)d;
+    }
+    if (pos < 0) {
+      for (int j = 0; j < t->nhsize; j++)
+        if (t->hash[j].key.tag != LUA_TNIL && key_eq(&t->hash[j].key, &key)) {
+          pos = t->nasize + j + 1; break;
+        }
+    }
+    if (pos < 0) pos = t->nasize + t->nhsize; /* unknown key: end */
+  }
+  for (; pos < t->nasize; pos++)
+    if (t->array[pos].tag != LUA_TNIL) {
+      setnvalue(&rk, (lua_Number)(pos + 1)); rv = t->array[pos]; ok = 1; break;
+    }
+  if (!ok)
+    for (int j = pos - t->nasize; j >= 0 && j < t->nhsize; j++) {
+      T_Node *n = &t->hash[j];
+      if (n->key.tag != LUA_TNIL && n->val.tag != LUA_TNIL) {
+        rk = n->key; rv = n->val; ok = 1; break;
+      }
+    }
+  pthread_mutex_unlock(&pfk_shared_state_lock);
+  if (!ok) { setnilvalue(res(L, 0)); top(L) = 1; return 1; }
+  *res(L, 0) = rk;
+  *res(L, 1) = rv;
+  top(L) = 2;
+  return 2;
+}
+
+/* ipairs iterator: (t, i) → i+1, t[i+1]  |  nil when t[i+1] is nil */
+static int l_ipairs_aux(lua_State *L) {
+  TValue tv = stack(L)[0];
+  TValue iv = stack(L)[1];
+  int nargs = top(L);
+  top(L) = 0;
+  if (tv.tag != LUA_TTABLE || nargs < 2 || iv.tag != LUA_TNUMBER) {
+    setnilvalue(res(L, 0)); top(L) = 1; return 1;
+  }
+  double i = iv.u.n + 1;
+  TValue k, v; setnvalue(&k, i);
+  table_get(L, tv.u.tab, &k, &v);
+  if (v.tag == LUA_TNIL) { setnilvalue(res(L, 0)); top(L) = 1; return 1; }
+  setnvalue(res(L, 0), i);
+  *res(L, 1) = v;
+  top(L) = 2;
+  return 2;
+}
+
+static void set_cfunc_val(TValue *v, lua_CFunction f) {
+  static T_Closure *cache[2];
+  static lua_CFunction fns[2];
+  int slot = (f == l_next) ? 0 : 1;
+  if (!cache[slot] || fns[slot] != f) {
+    T_Closure *cl = (T_Closure *)calloc(1, sizeof(T_Closure));
+    cl->isC = 1; cl->u.c.f = f; cl->u.c.nup = 0; cl->u.c.upval = NULL;
+    cache[slot] = cl; fns[slot] = f;
+  }
+  setclvalue(v, cache[slot]);
+}
+
 /* pairs(t) → next, t, nil */
 static int l_pairs(lua_State *L) {
-  TValue *t = arg(L, 0);
+  TValue t = stack(L)[0];
+  int nargs = top(L);
   top(L) = 0;
-  if (t && t->tag == LUA_TTABLE)
-    settabvalue(res(L, 0), t->u.tab);
-  else
-    setnilvalue(res(L, 0));
-  /* second result: table (or nil) */
-  if (t && t->tag == LUA_TTABLE)
-    settabvalue(res(L, 1), t->u.tab);
-  else
-    setnilvalue(res(L, 1));
+  set_cfunc_val(res(L, 0), l_next);
+  if (nargs >= 1 && t.tag == LUA_TTABLE) *res(L, 1) = t;
+  else setnilvalue(res(L, 1));
   setnilvalue(res(L, 2));
   top(L) = 3;
   return 3;
 }
 
-/* ipairs(t) → iterator, t, 0 */
+/* ipairs(t) → ipairs_aux, t, 0 */
 static int l_ipairs(lua_State *L) {
-  TValue *t = arg(L, 0);
+  TValue t = stack(L)[0];
+  int nargs = top(L);
   top(L) = 0;
-  if (t && t->tag == LUA_TTABLE)
-    settabvalue(res(L, 0), t->u.tab);
-  else
-    setnilvalue(res(L, 0));
-  if (t && t->tag == LUA_TTABLE)
-    settabvalue(res(L, 1), t->u.tab);
-  else
-    setnilvalue(res(L, 1));
+  set_cfunc_val(res(L, 0), l_ipairs_aux);
+  if (nargs >= 1 && t.tag == LUA_TTABLE) *res(L, 1) = t;
+  else setnilvalue(res(L, 1));
   setnvalue(res(L, 2), 0.0);
   top(L) = 3;
   return 3;
@@ -466,6 +566,7 @@ void luaopen_base(lua_State *L) {
   set_cfunc_global(L, "tonumber", l_tonumber);
   set_cfunc_global(L, "pairs", l_pairs);
   set_cfunc_global(L, "ipairs", l_ipairs);
+  set_cfunc_global(L, "next", l_next);
   set_cfunc_global(L, "pcall", l_pcall);
   set_cfunc_global(L, "xpcall", l_xpcall);
   set_cfunc_global(L, "error", l_error);

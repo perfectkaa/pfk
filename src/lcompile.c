@@ -520,6 +520,26 @@ static ExprResult parse_muldiv(Compiler *c) {
          (peek(c).op == LOP_MUL || peek(c).op == LOP_DIV || peek(c).op == LOP_MOD)) {
     int op = peek(c).op;
     advance(c);
+    /* BUGFIX/FEATURE: `a // b` floor division.  The lexer yields two
+     * `/` tokens, so `7 // 2` parsed as `7 / (/2)` → 0.  Compute
+     * floor(a/b) as (a - a%b) / b using existing opcodes (OP_MOD is
+     * Lua floored modulo, so this equals floor division exactly for
+     * finite operands). */
+    if (op == LOP_DIV && peek(c).kind == T_OP && peek(c).op == LOP_DIV) {
+      advance(c);
+      ExprResult right = parse_unary(c);
+      int rb = fresh_reg(c);
+      if (right.reg != rb) cg_emit(cg, MAKE_ABC(OP_MOVE, rb, right.reg, 0));
+      int ra = fresh_reg(c);
+      cg_emit(cg, MAKE_ABC(OP_MOVE, ra, left.reg, 0));
+      int rm = fresh_reg(c);
+      cg_emit(cg, MAKE_ABC(OP_MOD, rm, ra, rb));
+      cg_emit(cg, MAKE_ABC(OP_SUB, rm, ra, rm));
+      cg_emit(cg, MAKE_ABC(OP_DIV, rm, rm, rb));
+      left.reg = rm;
+      left.callpc1 = 0;
+      continue;
+    }
     ExprResult right = parse_unary(c);
     int opc;
     switch (op) {
@@ -1323,6 +1343,91 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
     }
     else if (match(c, T_FOR)) {
       Token nm = advance(c);
+      /* BUGFIX/FEATURE: generic for `for k,v in pairs(t) do ... end` was
+       * parsed as numeric for: the loop misfired (k,v all nil, body ran
+       * once with garbage).  Numeric for has `=` after the first name;
+       * anything else is a generic for over an iterator triple
+       * (iter,state,ctl) = explist.  Desugared with existing opcodes:
+       *   top: tmp=iter(state,ctl); if tmp==nil exit; vars=tmp..; ctl=tmp[0]; body; jmp top
+       * Iterator/state/control/vars/tmp all get PERSISTENT slots (below
+       * the recycle floor) so statement-boundary temp recycling in the
+       * body cannot clobber them. */
+      if (!(peek(c).kind == T_OP && peek(c).op == LOP_ASSIGN)) {
+        int gcap = 4, gn = 0;
+        char **gnames = (char **)malloc(sizeof(char *) * gcap);
+        gnames[gn++] = nm.name;
+        while (match_op(c, LOP_COMMA)) {
+          Token vn = advance(c);
+          if (gn >= gcap) { gcap *= 2; gnames = (char **)realloc(gnames, sizeof(char *) * gcap); }
+          gnames[gn++] = vn.name;
+        }
+        advance(c); /* consume `in` (keyword or name token, either way 1 token) */
+        int reg_iter = c->nlocals++;
+        int reg_state = c->nlocals++;
+        int reg_ctl = c->nlocals++;
+        int reg_tmp = c->nlocals++;
+        int tmpn = gn > 3 ? gn : 3;
+        for (int j = 1; j < tmpn; j++) c->nlocals++;
+        int *varregs = (int *)malloc(sizeof(int) * (gn ? gn : 1));
+        for (int i = 0; i < gn; i++) varregs[i] = c->nlocals++;
+        if (c->freereg < c->nlocals + 1) c->freereg = c->nlocals + 1;
+        /* explist -> iter,state,ctl (last call widened to fill) */
+        int dsts[3]; dsts[0] = reg_iter; dsts[1] = reg_state; dsts[2] = reg_ctl;
+        int filled = 0;
+        ExprResult last = (ExprResult){0, 0};
+        int have_last = 0;
+        for (;;) {
+          ExprResult e = parse_expr(c);
+          int more = match_op(c, LOP_COMMA);
+          if (more) {
+            if (filled < 3) {
+              if (e.reg != dsts[filled]) cg_emit(cg, MAKE_ABC(OP_MOVE, dsts[filled], e.reg, 0));
+              filled++;
+            }
+          } else { last = e; have_last = 1; }
+          if (!more) break;
+        }
+        if (have_last) {
+          if (last.callpc1 && filled < 3) {
+            int want = 3 - filled;
+            patch_call_nres(cg, last.callpc1 - 1, want);
+            for (int j = 0; j < want; j++)
+              cg_emit(cg, MAKE_ABC(OP_MOVE, dsts[filled + j], last.reg + j, 0));
+            filled = 3;
+          } else if (filled < 3) {
+            if (last.reg != dsts[filled]) cg_emit(cg, MAKE_ABC(OP_MOVE, dsts[filled], last.reg, 0));
+            filled++;
+          }
+        }
+        for (int i = filled; i < 3; i++)
+          cg_emit(cg, MAKE_ABC(OP_NIL, dsts[i], 0, 0));
+        push_scope(c);
+        for (int i = 0; i < gn; i++) declare_local(c, gnames[i], varregs[i]);
+        int looptop = cg->size;
+        cg_emit(cg, MAKE_ABC(OP_MOVE, reg_tmp, reg_iter, 0));
+        cg_emit(cg, MAKE_ABC(OP_MOVE, reg_tmp + 1, reg_state, 0));
+        cg_emit(cg, MAKE_ABC(OP_MOVE, reg_tmp + 2, reg_ctl, 0));
+        int cpc = cg->size;
+        cg_emit(cg, MAKE_ABC(OP_CALL, reg_tmp, 2, 1));
+        patch_call_nres(cg, cpc, gn);
+        int jexit = cg_emit_rel(cg, OP_IF, reg_tmp); /* first result nil/false -> exit */
+        for (int i = 0; i < gn; i++)
+          cg_emit(cg, MAKE_ABC(OP_MOVE, varregs[i], reg_tmp + i, 0));
+        cg_emit(cg, MAKE_ABC(OP_MOVE, reg_ctl, reg_tmp, 0));
+        accept_colon_or_do(c);
+        loop_enter(c);
+        parse_block(c, T_END);
+        match(c, T_END);
+        int jback = cg_emit_rel(cg, OP_JMP, 0);
+        cg_patch_rel(cg, jback, looptop);
+        int gend = cg->size;
+        cg_patch_rel(cg, jexit, gend);
+        loop_leave(c, gend);
+        pop_scope(c);
+        free(varregs);
+        free(gnames);
+        continue;
+      }
       match_op(c, LOP_ASSIGN);
       ExprResult lo = parse_expr(c);
       match_op(c, LOP_COMMA);

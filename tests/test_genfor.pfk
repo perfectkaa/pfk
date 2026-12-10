@@ -1,0 +1,54 @@
+-- generic for: pairs / ipairs / custom iterator
+local fails = 0
+local function check(name, got, want)
+  if got == want then print("ok   " .. name)
+  else print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want)); fails = fails + 1 end
+end
+
+local s = 0
+local cnt = 0
+for k, v in pairs({a = 1, b = 2, c = 3}) do
+  s = s + v
+  cnt = cnt + 1
+end
+check("pairs sum", s, 6)
+check("pairs count", cnt, 3)
+
+local n = 0
+for i, v in ipairs({5, 6, 7}) do
+  n = n + i * v
+end
+check("ipairs", n, 38)
+
+local keys = 0
+for k in pairs({10, 20, 30, 40}) do keys = keys + k end
+check("pairs one var", keys, 10)
+
+local e = 0
+for i, v in ipairs({}) do e = e + 1 end
+check("ipairs empty", e, 0)
+
+local br = 0
+for i, v in ipairs({1, 2, 3, 4, 5}) do
+  if i == 3 then break end
+  br = br + v
+end
+check("break in generic for", br, 3)
+
+local function range(m)
+  return function(st, c)
+    if c >= m then return nil end
+    return c + 1
+  end, nil, 0
+end
+local r = 0
+for i in range(4) do r = r + i end
+check("custom iterator", r, 10)
+
+local nest = 0
+for i, a in ipairs({1, 2}) do
+  for j, b in ipairs({10, 20}) do nest = nest + a * b end
+end
+check("nested", nest, 90)
+
+if fails == 0 then print("ALL GENFOR OK") else print(fails .. " FAILURES") end
