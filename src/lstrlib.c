@@ -63,14 +63,19 @@ static int s_sub(lua_State *L) {
   StkId s = stack(L);
   StkId i = stack(L) + 1;
   StkId j = stack(L) + 2;
+  int nargs_in = top(L);
   top(L) = 0;
   if (s->tag != LUA_TSTRING) {
     setstrvalue(stack(L), intern_string(L, "", 0));
     return 1;
   }
   int slen = (int)s->u.s->len;
-  int si = (int)(i->tag == LUA_TNUMBER ? i->u.n : 1);
-  int sj = (j->tag == LUA_TNUMBER) ? (int)j->u.n : slen;
+  int si = (nargs_in >= 2 && i->tag == LUA_TNUMBER) ? (int)i->u.n : 1;
+  int sj = (nargs_in >= 3 && j->tag == LUA_TNUMBER) ? (int)j->u.n : slen;
+  /* BUGFIX: Lua negative indices count from the end (-1 = last char).
+   * They were clamped to 1, so sub("hello", -3) returned "hello". */
+  if (si < 0) si = slen + si + 1;
+  if (sj < 0) sj = slen + sj + 1;
   if (si < 1) si = 1;
   if (sj > slen) sj = slen;
   if (si > sj) {
@@ -129,10 +134,17 @@ static int s_rep(lua_State *L) {
     return 1;
   }
   int slen = (int)s->u.s->len;
-  int cnt = (int)n->u.n;
-  if (cnt < 0) cnt = 0;
+  double dc = n->u.n;
+  int cnt = (dc > 0 && dc < 2147483647.0) ? (int)dc : 0;
+  /* BUGFIX: slen*cnt overflowed int (huge rep => negative malloc / heap
+   * overflow). Cap the result at 64 MB and fail soft with "". */
+  if (slen > 0 && (long long)slen * cnt > (64LL << 20)) cnt = 0;
   int total = slen * cnt;
-  char *buf = (char *)malloc(total + 1);
+  char *buf = (char *)malloc((size_t)total + 1);
+  if (!buf) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    return 1;
+  }
   int pos = 0;
   for (int i = 0; i < cnt; i++) {
     memcpy(buf + pos, s->u.s->data, slen);
@@ -195,7 +207,6 @@ static int s_find(lua_State *L) {
   const char *needle = p->u.s->data;
   int hl = (int)s->u.s->len;
   int nl = (int)p->u.s->len;
-  int start = 0;
   /* search */
   int found = -1;
   for (int i = 0; i + nl <= hl; i++) {
@@ -218,62 +229,91 @@ static int s_find(lua_State *L) {
   return 3;
 }
 
-/* format(fmt, ...) */
+/* format(fmt, ...) — supports %d %i %u %x %X %o %s %f %g %e %c %%
+ * BUGFIX: the old code zeroed top(L) first, so every argument read as
+ * empty/0; precision forms like %.2f were not parsed either. */
 static int s_format(lua_State *L) {
-  StkId fmt = stack(L);
-  top(L) = 0;
-  if (fmt->tag != LUA_TSTRING) {
+  int narg_in = top(L);
+  TValue fmtv = L->thread.stack[0];
+  if (fmtv.tag != LUA_TSTRING) {
+    top(L) = 0;
     setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
     return 1;
   }
-  /* simple format: replace %d, %s, %f with args */
-  char buf[512];
-  char *dst = buf;
-  const char *src = fmt->u.s->data;
-  int argi = 1;
-  while (*src && dst - buf < 511) {
-    if (*src == '%' && src[1]) {
-      src++;
-      switch (*src) {
-        case 'd':
-        case 'i': {
-          char tmp[32];
-          int v = (argi <= top(L)) ? (int)(stack(L)+argi-1)->u.n : 0;
-          int n = snprintf(tmp, 32, "%d", v);
-          memcpy(dst, tmp, n); dst += n;
-          argi++;
+  TValue args[32];
+  int na = narg_in - 1; if (na > 32) na = 32; if (na < 0) na = 0;
+  for (int i = 0; i < na; i++) args[i] = L->thread.stack[1 + i];
+  const char *src = fmtv.u.s->data;
+  size_t cap = strlen(src) + 256, len = 0;
+  char *buf = (char *)malloc(cap);
+  int argi = 0;
+  while (*src) {
+    if (*src != '%') { buf[len++] = *src++; }
+    else if (src[1] == '%') { buf[len++] = '%'; src += 2; argi++; }
+    else {
+      /* scan a minimal spec: % [flags] [width] [.prec] conv */
+      char spec[24];
+      int si = 0;
+      spec[si++] = '%';
+      const char *p = src + 1;
+      while (*p && strchr("-+ #0", *p) && si < 22) spec[si++] = *p++;
+      while (*p >= '0' && *p <= '9' && si < 22) spec[si++] = *p++;
+      if (*p == '.') { spec[si++] = *p++; while (*p >= '0' && *p <= '9' && si < 22) spec[si++] = *p++; }
+      char conv = *p ? *p : '%';
+      /* integer conversions receive (unsigned) long long: add "ll" */
+      if (strchr("diuxXo", conv) && si < 21) { spec[si++] = 'l'; spec[si++] = 'l'; }
+      spec[si++] = conv;
+      spec[si] = 0;
+      TValue *a = (argi < na) ? &args[argi] : NULL;
+      argi++;
+      char tmp[1024];
+      int n = -1;
+      switch (conv) {
+        case 'd': case 'i':
+          n = snprintf(tmp, sizeof(tmp), spec, a ? (long long)a->u.n : 0);
           break;
-        }
+        case 'u': case 'x': case 'X': case 'o':
+          n = snprintf(tmp, sizeof(tmp), spec, a ? (unsigned long long)a->u.n : 0);
+          break;
+        case 'f': case 'g': case 'e': case 'G': case 'E':
+          n = snprintf(tmp, sizeof(tmp), spec, a ? a->u.n : 0.0);
+          break;
+        case 'c':
+          n = snprintf(tmp, sizeof(tmp), spec, a ? (int)a->u.n : 0);
+          break;
         case 's': {
-          const char *s = (argi <= top(L)) ? ((stack(L)+argi-1)->tag == LUA_TSTRING ? (stack(L)+argi-1)->u.s->data : "nil") : "";
-          int n = (int)strlen(s);
-          if (dst + n + 1 > buf + 512) n = 511 - (dst - buf);
-          memcpy(dst, s, n); dst += n;
-          *dst = 0;
-          argi++;
-          break;
-        }
-        case 'f':
-        case 'g': {
-          char tmp[32];
-          double v = (argi <= top(L)) ? (stack(L)+argi-1)->u.n : 0;
-          int n = snprintf(tmp, 32, "%g", v);
-          memcpy(dst, tmp, n); dst += n;
-          argi++;
+          const char *sv = "";
+          T_String *ts = NULL;
+          if (a && a->tag == LUA_TSTRING) { sv = a->u.s->data; ts = a->u.s; }
+          if (!strchr(spec, '.') && ts) {
+            size_t sl = ts->len;
+            if (len + sl + 1 > cap) { cap = len + sl + 256; buf = (char *)realloc(buf, cap); }
+            memcpy(buf + len, sv, sl); len += sl;
+            src = p + 1;
+            continue;
+          }
+          n = snprintf(tmp, sizeof(tmp), spec, sv);
           break;
         }
         default:
-          *dst++ = '%';
-          *dst++ = *src;
+          n = snprintf(tmp, sizeof(tmp), "%%%c", conv);
+          break;
       }
-      src++;
-    } else {
-      *dst++ = *src++;
+      if (n > 0) {
+        size_t need = (size_t)n;
+        if (len + need + 1 > cap) { cap = (len + need + 1) * 2; buf = (char *)realloc(buf, cap); }
+        memcpy(buf + len, tmp, need); len += need;
+      }
+      src = p + 1;
     }
+    if (len + 2 > cap) { cap *= 2; buf = (char *)realloc(buf, cap); }
   }
-  *dst = 0;
+  buf[len] = 0;
+  top(L) = 0;
+  setstrvalue(stack(L), intern_string(L, buf, (unsigned int)len));
+  free(buf);
   top(L) = 1;
-  setstrvalue(stack(L), intern_string(L, buf, (unsigned int)(dst - buf)));
   return 1;
 }
 

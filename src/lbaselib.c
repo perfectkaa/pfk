@@ -76,7 +76,7 @@ static TValue *arg(lua_State *L, int i) {
 }
 
 /* read arg i as number (0 if missing/non-number) */
-static double arg_num(lua_State *L, int i) {
+static __attribute__((unused)) double arg_num(lua_State *L, int i) {
   TValue *p = arg(L, i);
   if (!p || p->tag != LUA_TNUMBER) return 0;
   return p->u.n;
@@ -211,9 +211,12 @@ static int l_ipairs(lua_State *L) {
   return 3;
 }
 
-/* pcall(f, ...) → ok [, result|error] */
+/* pcall(f, ...) → ok [, result|error]
+ * KNOWN LIMITATION: still a stub (does not call f).  A real pcall needs
+ * setjmp-based error unwinding and a call base above the caller's live
+ * frame (lua_pcall always runs at PFK_CSTAGE and would clobber the
+ * running chunk's registers).  Tracked in docs/USAGE.md. */
 static int l_pcall(lua_State *L) {
-  /* simplified: return true, true */
   top(L) = 0;
   setbvalue(res(L, 0), 1);
   setbvalue(res(L, 1), 1);
@@ -297,12 +300,19 @@ static int l_unpack(lua_State *L) {
     top(L) = 0;
     return 0;
   }
-  int n = t->u.tab->nasize;
-  top(L) = 0;
+  /* BUGFIX: used nasize (array capacity) and read t's slots after
+   * overwriting stack[0..] (which held t itself) — returned nil. */
+  TValue tv = *t;
+  int n = table_len(L, &tv);
+  if (n > 200) n = 200;
+  TValue vals[200];
   for (int i = 0; i < n; i++) {
-    *res(L, i) = t->u.tab->array[i];
-    top(L) = i + 1;
+    TValue k; setnvalue(&k, (lua_Number)(i + 1));
+    table_get(L, tv.u.tab, &k, &vals[i]);
   }
+  top(L) = 0;
+  for (int i = 0; i < n; i++) *res(L, i) = vals[i];
+  top(L) = n;
   return n;
 }
 

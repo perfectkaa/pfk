@@ -1,0 +1,53 @@
+-- stdlib regression tests (string.sub/rep/format, table.insert/remove/concat, unpack)
+local fails = 0
+local function check(name, got, want)
+  if got == want then
+    print("ok   " .. name)
+  else
+    print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want))
+    fails = fails + 1
+  end
+end
+
+-- string.sub negative indices
+check("sub -3", string.sub("hello", -3), "llo")
+check("sub 2,-2", string.sub("hello", 2, -2), "ell")
+check("sub 2", string.sub("hello", 2), "ello")
+check("sub empty", string.sub("hello", 4, 2), "")
+
+-- string.rep
+check("rep 3", string.rep("ab", 3), "ababab")
+check("rep 0", string.rep("ab", 0), "")
+check("rep neg", string.rep("ab", -5), "")
+
+-- string.format
+check("fmt d", string.format("%d", 42), "42")
+check("fmt s", string.format("x=%s y=%s", "a", "b"), "x=a y=b")
+check("fmt .2f", string.format("%.2f", 3.14159), "3.14")
+check("fmt 5d", string.format("%5d|", 7), "    7|")
+check("fmt x", string.format("%x", 255), "ff")
+check("fmt pct", string.format("100%%"), "100%")
+
+-- table.insert / remove / concat
+local t = {}
+table.insert(t, "a")
+table.insert(t, "b")
+table.insert(t, 1, "z")
+check("insert len", #t, 3)
+check("insert order", table.concat(t, ","), "z,a,b")
+local r = table.remove(t)
+check("remove last", r, "b")
+check("after remove", table.concat(t, ","), "z,a")
+local r1 = table.remove(t, 1)
+check("remove first", r1, "z")
+check("len after", #t, 1)
+check("remove empty", table.remove({}), nil)
+check("concat nums", table.concat({1, 2, 3}, "-"), "1-2-3")
+check("concat bignum", table.concat({123456789012345}, ""), "1.2345678901234e+14") -- %.14g like Lua
+
+-- unpack
+local a, b, c = unpack({10, 20, 30})
+check("unpack a", a, 10)
+check("unpack c", c, 30)
+
+if fails == 0 then print("ALL STDLIB OK") else print(fails .. " FAILURES") end

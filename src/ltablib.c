@@ -52,52 +52,69 @@ static void grow_array(T_Table *t, int idx) {
 }
 
 /* insert(t, [pos,] value) */
+/* BUGFIX: insert/remove/concat used t->nasize (array CAPACITY) as the
+ * length, and insert(t, v) treated `v` (arg 2) as the position slot's
+ * value only when 3 args were given; 2-arg insert read arg 3 = garbage.
+ * All length math now uses the border (#t) and goes through
+ * table_get/table_set so the array/hash invariants and lock hold. */
+static int tlen(lua_State *L, StkId t) { return table_len(L, t); }
+static void tget(lua_State *L, T_Table *tb, int i, TValue *out) {
+  TValue k; setnvalue(&k, (lua_Number)i); table_get(L, tb, &k, out);
+}
+static void tset(lua_State *L, T_Table *tb, int i, const TValue *v) {
+  TValue k; setnvalue(&k, (lua_Number)i); table_set(L, tb, &k, v);
+}
 static int t_insert(lua_State *L) {
-  StkId t = stack(L);
-  StkId pos = stack(L) + 1;
-  StkId val = stack(L) + 2;
+  int nargs = top(L);
+  TValue tv = stack(L)[0];
+  TValue a1 = stack(L)[1];
+  TValue a2 = stack(L)[2];
   top(L) = 0;
-  if (t->tag != LUA_TTABLE) return 0;
-  T_Table *tb = t->u.tab;
+  if (tv.tag != LUA_TTABLE) return 0;
+  T_Table *tb = tv.u.tab;
+  int n = tlen(L, &tv);
   int p;
-  if (pos->tag == LUA_TNUMBER) {
-    p = (int)pos->u.n;
+  TValue val;
+  if (nargs >= 3) {
+    p = (a1.tag == LUA_TNUMBER) ? (int)a1.u.n : n + 1;
     if (p < 1) p = 1;
+    if (p > n + 1) p = n + 1;
+    val = a2;
   } else {
-    p = tb->nasize + 1;
+    p = n + 1;
+    val = a1;
   }
-  grow_array(tb, p + 1);
-  /* shift */
-  for (int i = tb->nasize; i >= p; i--)
-    tb->array[i] = tb->array[i-1];
-  tb->array[p-1] = *val;
+  (void)grow_array;
+  for (int i = n; i >= p; i--) {
+    TValue x; tget(L, tb, i, &x); tset(L, tb, i + 1, &x);
+  }
+  tset(L, tb, p, &val);
   return 0;
 }
 
 /* remove(t [, pos]) */
 static int t_remove(lua_State *L) {
-  StkId t = stack(L);
-  StkId pos = stack(L) + 1;
+  int nargs = top(L);
+  TValue tv = stack(L)[0];
+  TValue pv = stack(L)[1];
   top(L) = 0;
-  if (t->tag != LUA_TTABLE) return 0;
-  T_Table *tb = t->u.tab;
-  int p;
-  if (pos->tag == LUA_TNUMBER)
-    p = (int)pos->u.n;
-  else
-    p = tb->nasize;
-  if (p < 1 || p > tb->nasize) {
+  if (tv.tag != LUA_TTABLE) return 0;
+  T_Table *tb = tv.u.tab;
+  int n = tlen(L, &tv);
+  int p = (nargs >= 2 && pv.tag == LUA_TNUMBER) ? (int)pv.u.n : n;
+  if (n == 0 || p < 1 || p > n) {
     setnilvalue(stack(L));
     top(L) = 1;
     return 1;
   }
-  TValue old = tb->array[p-1];
-  for (int i = p; i < tb->nasize; i++)
-    tb->array[i-1] = tb->array[i];
-  setnilvalue(&tb->array[tb->nasize-1]);
-  tb->nasize--;
-  top(L) = 1;
+  TValue old; tget(L, tb, p, &old);
+  for (int i = p; i < n; i++) {
+    TValue x; tget(L, tb, i + 1, &x); tset(L, tb, i, &x);
+  }
+  TValue nil; setnilvalue(&nil);
+  tset(L, tb, n, &nil);
   *stack(L) = old;
+  top(L) = 1;
   return 1;
 }
 
@@ -113,35 +130,31 @@ static int t_concat(lua_State *L) {
   T_Table *tb = t->u.tab;
   const char *seps = (sep->tag == LUA_TSTRING) ? sep->u.s->data : "";
   int seplen = (int)strlen(seps);
-  int total = 0;
-  for (int i = 0; i < tb->nasize; i++) {
-    if (tb->array[i].tag == LUA_TSTRING)
-      total += (int)tb->array[i].u.s->len + seplen;
-    else
-      total += 16 + seplen;
-  }
-  char *buf = (char *)malloc(total + 1);
-  int pos = 0;
-  for (int i = 0; i < tb->nasize; i++) {
-    if (i > 0) {
-      memcpy(buf + pos, seps, seplen);
-      pos += seplen;
+  /* BUGFIX: iterate the border (#t), not the array capacity (which
+   * appended "nil" entries), and use a 32-byte number buffer: snprintf
+   * into tmp[16] truncated 15+ digit numbers and memcpy'd the
+   * UNtruncated length (stack over-read). */
+  int n = tlen(L, t);
+  size_t cap = 64, pos = 0;
+  char *buf = (char *)malloc(cap);
+  for (int i = 1; i <= n; i++) {
+    TValue x; tget(L, tb, i, &x);
+    char tmp[40];
+    const char *piece; size_t pl;
+    if (x.tag == LUA_TSTRING) { piece = x.u.s->data; pl = x.u.s->len; }
+    else {
+      int w;
+      if (x.tag == LUA_TNUMBER) w = snprintf(tmp, sizeof(tmp), "%.14g", x.u.n);
+      else if (x.tag == LUA_TBOOLEAN) w = snprintf(tmp, sizeof(tmp), "%s", x.u.b ? "true" : "false");
+      else w = snprintf(tmp, sizeof(tmp), "nil");
+      if (w < 0) w = 0;
+      if (w >= (int)sizeof(tmp)) w = (int)sizeof(tmp) - 1;
+      piece = tmp; pl = (size_t)w;
     }
-    if (tb->array[i].tag == LUA_TSTRING) {
-      memcpy(buf + pos, tb->array[i].u.s->data, tb->array[i].u.s->len);
-      pos += (int)tb->array[i].u.s->len;
-    } else {
-      char tmp[16];
-      int n;
-      if (tb->array[i].tag == LUA_TNUMBER)
-        n = snprintf(tmp, 16, "%.14g", tb->array[i].u.n);
-      else if (tb->array[i].tag == LUA_TBOOLEAN)
-        n = snprintf(tmp, 16, "%s", tb->array[i].u.b ? "true" : "false");
-      else
-        n = snprintf(tmp, 16, "nil");
-      memcpy(buf + pos, tmp, n);
-      pos += n;
-    }
+    size_t need = pos + pl + (size_t)seplen + 1;
+    if (need > cap) { while (cap < need) cap *= 2; buf = (char *)realloc(buf, cap); }
+    if (i > 1) { memcpy(buf + pos, seps, (size_t)seplen); pos += (size_t)seplen; }
+    memcpy(buf + pos, piece, pl); pos += pl;
   }
   buf[pos] = 0;
   top(L) = 1;
