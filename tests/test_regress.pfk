@@ -1,0 +1,64 @@
+-- Regression tests for bugs fixed in the audit pass.
+-- Run directly: ./pfk tests/test_regress.pfk </dev/null
+
+-- 1. match must run ONLY the matching arm (was: every arm body ran).
+-- Arm bodies are expressions; side effects via calls.
+match 2 {
+  1 => print("match FAIL: arm 1 ran"),
+  2 => print("match: ok"),
+  3 => print("match FAIL: arm 3 ran")
+}
+
+-- 1b. if without else must NOT swallow the rest of the file.
+local fl = 0
+if fl == 1 then print("if FAIL: then ran") end
+print("if-no-else: ok")
+
+-- 1c. elseif chains.
+local ei = 3
+if ei == 1 then print("elseif FAIL 1") elseif ei == 2 then print("elseif FAIL 2") elseif ei == 3 then print("elseif: ok") else print("elseif FAIL else") end
+
+-- 1d. for loop followed by string-literal call (was: nil args via heap overflow).
+local acc = 0
+for i = 1, 5 do acc = acc + i end
+if acc == 15 then print("for: ok") else print("for: FAIL") end
+
+-- 2. match default arm `_`.
+match 9 {
+  1 => print("match FAIL: arm 1 ran"),
+  _ => print("match default: ok")
+}
+
+-- 2b. match as an expression.
+local mx = match 2 { 1 => 10, 2 => 20, _ => 99 }
+if mx == 20 then print("match expr: ok") else print("match expr: FAIL") end
+local md = match 7 { 1 => 10, _ => 99 }
+if md == 99 then print("match expr default: ok") else print("match expr default: FAIL") end
+
+-- 2c. field stores and nested field stores (were silently discarded).
+local t = {}
+t.x = 5
+local u = {a = {}}
+u.a.b = 9
+if t.x == 5 and u.a.b == 9 then print("field store: ok") else print("field store: FAIL") end
+
+-- 3. channel bound methods on the same thread (was: send dropped / hang).
+local ch = coro.chan.new()
+ch.send(42)
+local got = ch.recv()
+if got == 42 then print("chan method: ok") else print("chan method: FAIL") end
+
+-- 4. channel bound methods across a goroutine (was: recv nil / hang).
+local ch2 = coro.chan.new()
+goroutine(function()
+  ch2.send(7)
+end)
+local v = ch2.recv()
+if v == 7 then print("chan go: ok") else print("chan go: FAIL") end
+
+-- 5. module-style channel calls still work.
+local c3 = coro.chan.new()
+coro.chan.send(c3, 5)
+if coro.chan.recv(c3) == 5 then print("chan module: ok") else print("chan module: FAIL") end
+
+print("regress: done")

@@ -16,7 +16,10 @@ typedef enum {
    * `let` ~ `local`, `fn` ~ `function`, `match` + `=>` (Rust-style),
    * `goroutine` / `chan` (Go-style sugar mapping to OP_GOSPAWN + lcoro2). */
   T_LET, T_FN, T_MATCH, T_GOROUTINE, T_CHAN,
-  T_LEQ, T_GEQ, T_CONCAT, T_DOTS
+  T_LEQ, T_GEQ, T_CONCAT, T_DOTS,
+  T_ELSEIF   /* appended at the END on purpose: inserting mid-enum would
+                renumber later kinds and break any object files built
+                against the old numbering (Makefile has no header deps) */
 } TokKind;
 
 /* op ids for T_OP (lexer-side operator codes, NOT VM bytecodes).

@@ -59,6 +59,7 @@ Token lex(Lexer *lx) {
     else if (len==2 && !strcmp(name,"if"))       t.kind = T_IF;
     else if (len==4 && !strcmp(name,"then"))     t.kind = T_THEN;
     else if (len==4 && !strcmp(name,"else"))     t.kind = T_ELSE;
+    else if (len==6 && !strcmp(name,"elseif"))   t.kind = T_ELSEIF;
     else if (len==3 && !strcmp(name,"end"))      t.kind = T_END;
     else if (len==2 && !strcmp(name,"do"))       t.kind = T_DO;
     else if (len==5 && !strcmp(name,"while"))    t.kind = T_WHILE;

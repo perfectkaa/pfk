@@ -154,6 +154,25 @@ static Chan *chan_make(void) {
   pthread_cond_init(&c->cv, NULL);
   return c;
 }
+/* Bound method closure: stashes the Chan* in the closure's upval slot
+ * (the VM's C-call path does not read upvals for isC closures, so this
+ * is a safe side channel — same trick as CJob ids in lvm.c).  Method
+ * calls like ch.send(v) stage only the *arguments* at stack[0..], so
+ * self_chan() must recover the channel from L->thread.cur, not stack. */
+static void put_bound_cfunc(lua_State *L, T_Table *parent, const char *name,
+                            lua_CFunction f, Chan *c) {
+  TValue key, val;
+  T_String *s = intern_string(L, name, (unsigned int)strlen(name));
+  setstrvalue(&key, s);
+  T_Closure *cl = (T_Closure *)malloc(sizeof(T_Closure));
+  cl->isC = 1;
+  cl->u.c.f = f;
+  cl->u.c.nup = 1;
+  cl->u.c.upval = (TValue *)(void *)c;
+  setclvalue(&val, cl);
+  table_set(L, parent, &key, &val);
+}
+
 static int chan_new(lua_State *L) {
   Chan *c = chan_make();
   T_Table *box = new_table(L);
@@ -167,9 +186,9 @@ static int chan_new(lua_State *L) {
     val.tag = LUA_TLIGHTUSERDATA;
     table_set(L, box, &key, &val);
   }
-  put_cfunc(L, box, "send", chan_send);
-  put_cfunc(L, box, "recv", chan_recv);
-  put_cfunc(L, box, "close", chan_close);
+  put_bound_cfunc(L, box, "send", chan_send, c);
+  put_bound_cfunc(L, box, "recv", chan_recv, c);
+  put_bound_cfunc(L, box, "close", chan_close, c);
   TValue *slot = &L->thread.stack[0];
   settabvalue(slot, box);
   slot->tag = LUA_TTABLE;
@@ -179,6 +198,10 @@ static int chan_new(lua_State *L) {
 /* Self-box resolver: given the VM's stack, return the Chan for the
  * channel box at stack[0] (the method self). */
 static Chan *self_chan(lua_State *L) {
+  /* Bound method: channel stashed in the called closure's upval slot. */
+  T_Closure *cur = L->thread.cur;
+  if (cur && cur->isC && cur->u.c.nup >= 1 && cur->u.c.upval)
+    return (Chan *)(void *)cur->u.c.upval;
   TValue *self = &L->thread.stack[0];
   if (self->tag == LUA_TTABLE && self->u.tab)
     return box_chan(self->u.tab);
@@ -187,16 +210,28 @@ static Chan *self_chan(lua_State *L) {
     return (Chan *)self->u.ptr;
   return NULL;
 }
+static int is_bound_call(lua_State *L) {
+  T_Closure *cur = L->thread.cur;
+  return cur && cur->isC && cur->u.c.nup >= 1 && cur->u.c.upval;
+}
 static int chan_send(lua_State *L) {
   Chan *c = self_chan(L);
   if (!c) return 0;
-  TValue v = L->thread.stack[1];
+  /* ch.send(v) -> v at [0];  chan.send(ch, v) -> v at [1]. */
+  TValue v;
+  int vi = is_bound_call(L) ? 0 : 1;
+  if (vi < L->thread.top) v = L->thread.stack[vi];
+  else setnilvalue(&v);
   pthread_mutex_lock(&c->m);
-  if (!c->closed && c->count < 64) {
+  /* Block (Go semantics) while the 64-slot ring is full instead of
+   * silently dropping the value. */
+  while (!c->closed && c->count >= 64)
+    pthread_cond_wait(&c->cv, &c->m);
+  if (!c->closed) {
     c->buf[c->tail] = v;
     c->tail = (c->tail + 1) & 63;
     c->count++;
-    pthread_cond_signal(&c->cv);
+    pthread_cond_broadcast(&c->cv);
   }
   pthread_mutex_unlock(&c->m);
   return 0;
@@ -216,6 +251,7 @@ static int chan_recv(lua_State *L) {
     out = c->buf[c->head];
     c->head = (c->head + 1) & 63;
     c->count--;
+    pthread_cond_broadcast(&c->cv);   /* wake a sender blocked on full */
   } else {
     setnilvalue(&out);
   }

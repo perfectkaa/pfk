@@ -49,11 +49,44 @@ static int trace_go(void) {
   return g_trace_go;
 }
 
+/* Hard cap on VM stack slots (~16 MB of TValues): runaway recursion
+ * must fail cleanly instead of exhausting phone RAM. */
+#define PFK_MAX_STACK (1 << 20)
+
 static void grow_stack(lua_State *L, int need) {
   if (L->thread.stacksize < need + 4) {
-    int newsize = L->thread.stacksize * 2;
+    int oldsize = L->thread.stacksize;
+    int newsize = oldsize * 2;
     if (newsize < need + 4) newsize = need + 4;
-    L->thread.stack = (TValue *)realloc(L->thread.stack, sizeof(TValue) * newsize);
+    if (need + 4 > PFK_MAX_STACK) {
+      fprintf(stderr, "pfk: stack overflow (need %d slots, limit %d)\n",
+              need + 4, PFK_MAX_STACK);
+      exit(1);
+    }
+    if (newsize > PFK_MAX_STACK) newsize = PFK_MAX_STACK;
+    /* NOTE: `dst` pointers into this stack held by the caller frame
+     * (exec_lua computes `TValue *dst = &stack[reg_base+a]` BEFORE each
+     * op) become dangling after realloc.  Every OP handler must use
+     * dst only *before* any grow_stack/alloc that can move the buffer,
+     * and re-derive slots via L->thread.stack[] afterwards. */
+    TValue *ns = (TValue *)realloc(L->thread.stack, sizeof(TValue) * newsize);
+    if (!ns) {
+      fprintf(stderr, "pfk: out of memory growing stack to %d slots\n", newsize);
+      exit(1);
+    }
+    /* Fresh slots must read as nil, never as stale heap garbage.
+     * BUGFIX: realloc may return the SAME buffer grown in place, but
+     * the grown region beyond oldsize is uninitialized heap — nil-fill
+     * it.  (The chunk runs at PFK_CSTAGE=64, right at the initial
+     * stack size 64, so the first OP_LOADK/OP_LUACALL beyond slot 64
+     * used to read garbage tags and the VM silently mis-branched.) */
+    /* Fresh slots must read as nil, never as stale heap garbage.
+     * (Do NOT start filling below the previously-allocated size: lapi.c
+     * reallocs shared stacks without updating stacksize consistently in
+     * every path, and slots in [oldsize..used) may hold LIVE registers
+     * of an enclosing frame — nil-filling them is what broke `for`. ) */
+    for (int i = oldsize; i < newsize; i++) setnilvalue(&ns[i]);
+    L->thread.stack = ns;
     L->thread.stacksize = newsize;
   }
 }
@@ -101,13 +134,25 @@ static int do_call(lua_State *L, T_Closure *fcl, int reg_base, int a, int narg, 
   grow_stack(L, call_base + narg + 4);
 
   if (fcl->isC) {
-    TValue abuf[64];
-    int n = narg < 64 ? narg : 64;
-    for (int i = 0; i < n; i++)
-      abuf[i] = L->thread.stack[call_base + 1 + i];
-    for (int i = 0; i < n; i++)
-      L->thread.stack[i] = abuf[i];
+    /* Stage ALL args into [0..narg).  Destination index i is always
+     * below source index call_base+1+i, so a forward copy never reads
+     * a slot it already overwrote (no fixed 64-slot buffer => no
+     * truncation of args 65+). */
+    /* Buffered copy (src and dst ranges may overlap in either
+     * direction); heap fallback removes the old silent 64-arg cap. */
+    {
+      TValue sbuf[64];
+      TValue *abuf = narg <= 64 ? sbuf : (TValue *)malloc(sizeof(TValue) * (size_t)narg);
+      if (!abuf) { fprintf(stderr, "pfk: out of memory staging %d args\n", narg); exit(1); }
+      for (int i = 0; i < narg; i++)
+        abuf[i] = L->thread.stack[call_base + 1 + i];
+      for (int i = 0; i < narg; i++)
+        L->thread.stack[i] = abuf[i];
+      if (abuf != sbuf) free(abuf);
+    }
     L->thread.top = narg;
+    T_Closure *saved_cur = L->thread.cur;
+    L->thread.cur = fcl;
     if (trace_call()) {
       fprintf(stderr, "    [do_call] C fn call_base=%d narg=%d nres=%d (f=%p top=%d stacksize=%d)\n",
               call_base, narg, nres, (void*)fcl->u.c.f,
@@ -116,6 +161,7 @@ static int do_call(lua_State *L, T_Closure *fcl, int reg_base, int a, int narg, 
         fprintf(stderr, "      arg[%d] tag=%d\n", i, L->thread.stack[i].tag);
     }
     int cr = fcl->u.c.f(L);
+    L->thread.cur = saved_cur;
     if (cr < 0) cr = 0;
     if (trace_call()) {
       fprintf(stderr, "      C returned nres=%d\n", cr);
@@ -179,14 +225,14 @@ int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc) {
   T_Closure *cl = fn->u.cl;
   int nret;
   if (cl->isC) {
-    TValue abuf[64];
-    int nn = nargs < 64 ? nargs : 64;
-    for (int i = 0; i < nn; i++)
-      abuf[i] = L->thread.stack[base + 1 + i];
-    for (int i = 0; i < nn; i++)
-      L->thread.stack[i] = abuf[i];
+    /* Forward copy is overlap-safe (dest i < src base+1+i); no 64 cap. */
+    for (int i = 0; i < nargs; i++)
+      L->thread.stack[i] = L->thread.stack[base + 1 + i];
     L->thread.top = nargs;
+    T_Closure *saved_cur = L->thread.cur;
+    L->thread.cur = cl;
     int cr = cl->u.c.f(L);
+    L->thread.cur = saved_cur;
     if (cr < 0) cr = 0;
     int nret2 = cr;
     if (nresults > 0 && nresults < nret2) nret2 = nresults;
@@ -522,6 +568,15 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
   if (trace_vm())
     fprintf(stderr, "  [exec_lua enter] cl=%p base=%d nargs=%d nres=%d ncode=%d\n",
       (void*)cl, base, nargs, nresults, cl->u.l.p ? cl->u.l.p->ncode : -1);
+  /* BUGFIX (heap overflow): the frame addresses registers
+   * reg_base + 0..255 (A is 8-bit; B/C up to 511 but only as
+   * registers < 256 in practice) plus C-call staging above them, yet
+   * the stack was never grown before the first write.  The chunk runs
+   * at base PFK_CSTAGE=64 on a LUA_MINSTACK-sized buffer, so every
+   * register write landed past the allocation.  Reserve the whole
+   * window up front; `dst` pointers computed per-op stay valid within
+   * an op unless a nested call grows the stack. */
+  grow_stack(L, base + 256 + 8);
   Bytecode *code = cl->u.l.p->code;
   int ncode = cl->u.l.p->ncode;
   Const *k = cl->u.l.p->k;

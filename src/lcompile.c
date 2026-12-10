@@ -132,6 +132,8 @@ typedef struct {
   lua_State *L;
   int nlocals;   /* number of persistent local slots (registers [0..nlocals) */
   int freereg;   /* next free TEMPORARY register; always >= nlocals */
+  int stop2;     /* extra block terminator (-1 = none); see parse_block_multi */
+  int stop3;
 } Compiler;
 
 static Token peek(Compiler *c) {
@@ -278,6 +280,7 @@ static ExprResult parse_table(Compiler *c);
 static ExprResult parse_call(Compiler *c, Token fn, int nres);
 static ExprResult parse_suffixed_atom(Compiler *c);
 static ExprResult parse_primary(Compiler *c);
+static ExprResult parse_match(Compiler *c);
 static ExprResult parse_power(Compiler *c);
 static ExprResult parse_unary(Compiler *c);
 static ExprResult parse_muldiv(Compiler *c);
@@ -526,6 +529,12 @@ static ExprResult parse_primary(Compiler *c) {
       int ci = cg_const_str(cg, t.str);
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
       return (ExprResult){reg};
+    }
+    case T_MATCH: {
+      /* Expression form: `local x = match v { 1 => a, _ => b }`.
+       * parse_match expects the keyword already consumed. */
+      advance(c);
+      return parse_match(c);
     }
     case T_FUNCTION: {
       advance(c);
@@ -896,7 +905,10 @@ static ExprResult parse_match_atom(Compiler *c) {
 static ExprResult parse_match(Compiler *c) {
   CodeGen *cg = &c->cg;
   if (getenv("PFK_TRACE_MATCH")) { Token _n = peek(c); fprintf(stderr, "  [MATCH] entered, next.kind=%d\n", (int)_n.kind); }
-  advance(c); /* consume `match` */
+  /* NOTE: the `match` keyword was ALREADY consumed by the caller
+   * (`match(c, T_MATCH)` in parse_block).  The old extra advance(c)
+   * swallowed the subject, so the subject parser ate the `{` and the
+   * whole construct degraded into "evaluate every arm body". */
   /*
    * The subject must be a single *primary* atom, NOT a full
    * `parse_expr`: a greedy expression parser would swallow the trailing
@@ -920,51 +932,83 @@ static ExprResult parse_match(Compiler *c) {
   }
   int resreg = fresh_reg(c);
   cg_emit(cg, MAKE_ABC(OP_NIL, resreg, 1, 0)); /* default value */
-  int jmpend = cg_emit_rel(cg, OP_JMP, 0); /* skip all arms if none match */
-  /* Every arm's "matched" exit jump must land past the LAST arm, but the
-   * final target is only known after the loop, so collect the pending
-   * back-refs and patch them in one pass. */
-  int *jmpout = (int *)malloc(sizeof(int) * 16);
-  int njmpout = 0;
+  /* BUGFIX: previously each arm's BODY was compiled before its equality
+   * test, so every arm body executed unconditionally (all arms printed),
+   * and a leading unconditional jump plus a 16-entry exit-jump cap made
+   * longer matches mis-branch.  Now, per arm:
+   *     <pattern>; eq = (subj == pat); IF !eq -> next arm
+   *     <body>;    res = body;         JMP -> end
+   * `_` is a catch-all default arm. */
+  int *jmpout = NULL;
+  int njmpout = 0, capout = 0;
   for (;;) {
-    ExprResult pat = parse_expr(c);
+    if (match_op(c, LOP_RBRACE)) break;          /* `}` (also handles trailing comma) */
+    if (peek(c).kind == T_EOF) break;
+    int is_default = 0;
+    Token pt = peek(c);
+    if (pt.kind == T_NAME && pt.name && strcmp(pt.name, "_") == 0) {
+      advance(c);
+      is_default = 1;
+    }
+    int jmp = -1;
+    if (!is_default) {
+      ExprResult pat = parse_expr(c);
+      int eq = fresh_reg(c);
+      /* OP_EQ: dst = (B == C). */
+      cg_emit(cg, MAKE_ABC(OP_EQ, eq, subj.reg, pat.reg));
+      /* OP_IF jumps when its operand is FALSE -> skip to next arm. */
+      jmp = cg_emit_rel(cg, OP_IF, eq);
+    }
     if (!match_op(c, LOP_ARROW)) {
-      match_op(c, LOP_RBRACE); /* skip rest if malformed */
+      if (jmp >= 0) cg_patch_rel(cg, jmp, cg->size);
+      match_op(c, LOP_RBRACE); /* malformed: stop */
       break;
     }
     ExprResult body = parse_expr(c);
-    int eq = fresh_reg(c);
-    cg_emit(cg, MAKE_ABC(OP_MOVE, eq, pat.reg, 0));
-    /* OP_EQ in this VM: dst = (b == c).  eq already holds the pattern,
-     * so this yields eq = (subject == pattern). */
-    cg_emit(cg, MAKE_ABC(OP_EQ, eq, subj.reg, eq));
-    /* Mismatch (eq false) -> next arm.  OP_IF jumps on a FALSE operand. */
-    int jmp = cg_emit_rel(cg, OP_IF, eq);
     cg_emit(cg, MAKE_ABC(OP_MOVE, resreg, body.reg, 0));
-    /* Match -> exit the whole match (patched to the final end below). */
-    int jo = cg_emit_rel(cg, OP_JMP, 0);
-    if (njmpout < 16) jmpout[njmpout++] = jo;
-    match_op(c, LOP_COMMA);
+    if (njmpout >= capout) {
+      capout = capout ? capout * 2 : 8;
+      jmpout = (int *)realloc(jmpout, sizeof(int) * capout);
+    }
+    jmpout[njmpout++] = cg_emit_rel(cg, OP_JMP, 0);
+    if (jmp >= 0) cg_patch_rel(cg, jmp, cg->size); /* mismatch -> next arm */
     if (!match_op(c, LOP_COMMA)) {
       match_op(c, LOP_RBRACE);
       break;
     }
-    /* Mismatch jump target = the next arm, which is the current position. */
-    cg_patch_rel(cg, jmp, cg->size);
   }
   int end = cg->size;
-  cg_patch_rel(cg, jmpend, end);
   for (int i = 0; i < njmpout; i++)
-    cg_patch_rel(cg, jmpout[i], end);   /* each match exits the match */
+    cg_patch_rel(cg, jmpout[i], end);   /* each matched arm exits the match */
   free(jmpout);
   return (ExprResult){resreg};
 }
 
+/* A block variant that stops at ANY of three delimiters.  The old
+ * single-token parse_block(c, T_ELSE) swallowed `end` (and everything
+ * after it) into the then-branch of `if cond then ... else ... end`
+ * statements without an else at the same nesting level. */
+static ExprResult parse_block(Compiler *c, TokKind until);
+static ExprResult parse_block_multi(Compiler *c, TokKind u1, TokKind u2, TokKind u3) {
+  int s2 = c->stop2, s3 = c->stop3;
+  c->stop2 = (int)u2;
+  c->stop3 = (int)u3;
+  ExprResult r = parse_block(c, u1);
+  c->stop2 = s2;
+  c->stop3 = s3;
+  return r;
+}
 static ExprResult parse_block(Compiler *c, TokKind until) {
   CodeGen *cg = &c->cg;
+  /* Extra terminators apply only to THIS block level; nested blocks
+   * (loop bodies, function bodies, inner ifs) must not inherit them. */
+  int my2 = c->stop2, my3 = c->stop3;
+  c->stop2 = -1;
+  c->stop3 = -1;
   for (;;) {
     Token t = peek(c);
     if (t.kind == until || t.kind == T_EOF) break;
+    if ((int)t.kind == my2 || (int)t.kind == my3) break;
     /* The temp pool is recycled at the start of EVERY statement: at a
      * statement boundary all temporaries of the previous statement are
      * dead.  This keeps c->freereg bounded (without it the register
@@ -1034,21 +1078,42 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
     }
     else if (match(c, T_IF)) {
       /* Lua-style `if e then ... end` */
-      ExprResult cond = parse_expr(c);
-      accept_colon_or_then(c);
-      int ifidx = cg_emit_rel(cg, OP_IF, cond.reg);
-      parse_block(c, T_ELSE);
-      int end_then = cg->size;
-      int jmpidx = cg_emit_rel(cg, OP_JMP, 0);
-      int has_else = match(c, T_ELSE);
-      if (has_else)
-        parse_block(c, T_END);
-      else
+      /* BUGFIX: the then-block used parse_block(c, T_ELSE), which only
+       * stops at `else`/EOF — so `if c then ... end` (no else) swallowed
+       * the `end` and the REST OF THE FILE into the then-branch; a false
+       * condition skipped all later statements.  Also the false-branch
+       * target was the jump-over-else instruction itself.  Now:
+       *   cond; IF !cond -> next;  then-body;  JMP end
+       *   next: [elseif cond2 ...] [else body] end
+       * `elseif` is supported as a chain. */
+      int *exits = NULL;
+      int nexits = 0, capexits = 0;
+      for (;;) {
+        ExprResult cond = parse_expr(c);
+        accept_colon_or_then(c);
+        int ifidx = cg_emit_rel(cg, OP_IF, cond.reg);
+        parse_block_multi(c, T_ELSE, T_ELSEIF, T_END);
+        Token nt = peek(c);
+        if (nt.kind == T_ELSE || nt.kind == T_ELSEIF) {
+          if (nexits >= capexits) {
+            capexits = capexits ? capexits * 2 : 4;
+            exits = (int *)realloc(exits, sizeof(int) * capexits);
+          }
+          exits[nexits++] = cg_emit_rel(cg, OP_JMP, 0);
+        }
+        cg_patch_rel(cg, ifidx, cg->size);   /* false -> after then-body */
+        if (match(c, T_ELSEIF)) {
+          recycle_temps(c);
+          continue;
+        }
+        if (match(c, T_ELSE))
+          parse_block(c, T_END);
         match(c, T_END);
-      int end = cg->size;
-      int target = has_else ? end_then : end;
-      cg_patch_rel(cg, ifidx, target);
-      cg_patch_rel(cg, jmpidx, end);
+        break;
+      }
+      for (int i = 0; i < nexits; i++)
+        cg_patch_rel(cg, exits[i], cg->size);
+      free(exits);
     }
     else if (match(c, T_WHILE)) {
       int start = cg->size;
@@ -1358,10 +1423,55 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
         if (is_assign || is_dot) {
           advance(c); /* consume the name */
           if (is_dot) {
-            Token fld = advance(c); /* field name */
-            advance(c); /* '=' */
-            ExprResult v = parse_expr(c);
-            (void)fld; (void)v;
+            /* BUGFIX: `a.b = v` and `a.b(args)` statements.  The old code
+             * consumed NAME '.' FIELD, then blindly skipped one token
+             * (assumed '='), evaluated the rest and DISCARDED it — so
+             * field stores never happened and method-call statements
+             * like `ch.send(42)` were silently dropped (no OP_CALL). */
+            int basereg = fresh_reg(c);
+            if (lreg >= 0)
+              cg_emit(cg, MAKE_ABC(OP_MOVE, basereg, lreg, 0));
+            else {
+              T_String *ns = intern_string(c->L, lhs.name, (unsigned int)strlen(lhs.name));
+              int ci = cg_const_str(cg, ns);
+              cg_emit(cg, MAKE_ABx(OP_GETG, basereg, ci));
+            }
+            while (match_op(c, LOP_DOT)) {
+              Token fld = advance(c);
+              int keyreg = fresh_reg(c);
+              int fci = cg_const_str(cg, intern_string(c->L, fld.name, (unsigned int)strlen(fld.name)));
+              cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg, fci));
+              Token nx = peek(c);
+              if (nx.kind == T_OP && nx.op == LOP_ASSIGN) {
+                advance(c); /* '=' */
+                ExprResult v = parse_expr(c);
+                cg_emit(cg, MAKE_ABC(OP_SETTAB, keyreg, basereg, v.reg));
+                break;
+              }
+              int r = fresh_reg(c);
+              cg_emit(cg, MAKE_ABC(OP_GETTAB, r, basereg, keyreg));
+              basereg = r;
+              if (nx.kind == T_OP && nx.op == LOP_LPAREN) {
+                /* call statement on the field: args at r+1.., 0 results */
+                advance(c); /* '(' */
+                int fnreg = fresh_reg(c);
+                cg_emit(cg, MAKE_ABC(OP_MOVE, fnreg, r, 0));
+                int narg = 0;
+                if (!(peek(c).kind == T_OP && peek(c).op == LOP_RPAREN)) {
+                  do {
+                    ExprResult a = parse_expr(c);
+                    int dest = fnreg + 1 + narg;
+                    if (a.reg != dest)
+                      cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
+                    if (c->freereg < dest + 1) c->freereg = dest + 1;
+                    narg++;
+                  } while (match_op(c, LOP_COMMA));
+                }
+                match_op(c, LOP_RPAREN);
+                cg_emit(cg, MAKE_ABC(OP_CALL, fnreg, narg, 0));
+                break;
+              }
+            }
           } else {
             advance(c); /* consume '=' */
             ExprResult v = parse_expr(c);
@@ -1403,6 +1513,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
    * entire frame after the first nested block. */
   if (until == T_EOF)
     cg_emit(cg, MAKE_ABC(OP_RETURN, 0, 0, 0));
+  (void)my2; (void)my3;
   return (ExprResult){0};
 }
 
@@ -1433,12 +1544,20 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name) {
   push_scope(&comp);
   comp.stack[comp.nscope-1].nextreg = 0;
   comp.freereg = 0;   /* temp pool starts at 0; fresh_reg keeps it above locals */
+  comp.stop2 = -1;
+  comp.stop3 = -1;
 
   parse_block(&comp, T_EOF);
 
   if (getenv("PFK_DUMP")) {
     CodeGen *_d = &comp.cg;
     fprintf(stderr, "DUMP nconst=%d ncode=%d\n", _d->nconsts, _d->size);
+    for (int _k = 0; _k < _d->nconsts; _k++) {
+      Const *kk = &_d->consts[_k];
+      if (kk->tag == LUA_TNUMBER) fprintf(stderr, "  k%d num %.14g\n", _k, kk->u.n);
+      else if (kk->tag == LUA_TSTRING) fprintf(stderr, "  k%d str \"%s\"\n", _k, kk->u.s ? kk->u.s->data : "(null)");
+      else fprintf(stderr, "  k%d tag=%d\n", _k, kk->tag);
+    }
     for (int _i = 0; _i < _d->size; _i++) {
       unsigned inst = _d->data[_i];
       fprintf(stderr, "  [%2d] op=%3u a=%3u b=%3u c=%3u\n",
