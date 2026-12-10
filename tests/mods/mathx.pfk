@@ -1,0 +1,6 @@
+local M = {}
+M.loads = (M.loads or 0) + 1
+function M.square(x) return x * x end
+function M.add(a, b) return a + b end
+LOADCOUNT = (LOADCOUNT or 0) + 1
+return M

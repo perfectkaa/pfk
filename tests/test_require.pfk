@@ -1,0 +1,43 @@
+-- require / dofile / load
+local fails = 0
+local function check(name, got, want)
+  if got == want then print("ok   " .. name)
+  else print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want)); fails = fails + 1 end
+end
+
+package.path = "tests/mods/?.pfk;tests/mods/?/init.pfk"
+
+local mx = require("mathx")
+check("require fn", mx.square(7), 49)
+check("require fn2", mx.add(2, 3), 5)
+local mx2 = require("mathx")
+check("require cached (same table)", mx2 == mx, true)
+check("module body ran once", LOADCOUNT, 1)
+check("package.loaded", package.loaded.mathx == mx, true)
+
+check("init.pfk dir module", require("util").name, "util")
+check("module without return -> true", require("side"), true)
+check("module side effect", SIDE, 42)
+
+local ok, err = pcall(require, "does_not_exist")
+check("missing module errors", ok, false)
+check("missing msg", tostring(err):find("not found") ~= nil, true)
+
+local ok2, err2 = pcall(require, "cyc_a")
+check("cycle detected", ok2, false)
+check("cycle msg", tostring(err2):find("loop") ~= nil, true)
+
+local a, b = dofile("tests/mods/ret.pfk")
+check("dofile ret1", a, 1)
+check("dofile ret2", b, 2)
+local ok3 = pcall(dofile, "tests/mods/nope.pfk")
+check("dofile missing errors", ok3, false)
+
+local f = load("return 6 * 7")
+check("load returns function", type(f), "function")
+check("load call", f(), 42)
+local g = load("X_FROM_LOAD = 5")
+g()
+check("load side effect", X_FROM_LOAD, 5)
+
+if fails == 0 then print("ALL REQUIRE OK") else print(fails .. " FAILURES") end

@@ -140,9 +140,13 @@ static int l_tostring(lua_State *L) {
   char buf[64];
   int len;
   if (p && p->tag == LUA_TSTRING) {
-    len = (int)p->u.s->len;
-    memcpy(buf, p->u.s->data, len);
-    buf[len] = 0;
+    /* BUGFIX (ASan stack-buffer-overflow): strings >= 64 bytes were
+     * memcpy'd into buf[64].  A string is already interned: return it. */
+    T_String *s = p->u.s;
+    top(L) = 0;
+    setstrvalue(res(L, 0), s);
+    top(L) = 1;
+    return 1;
   } else if (p && p->tag == LUA_TNUMBER) {
     len = snprintf(buf, sizeof(buf), "%.14g", p->u.n);
   } else if (p && p->tag == LUA_TBOOLEAN) {
@@ -503,35 +507,173 @@ static int l_rawequal(lua_State *L) {
 }
 
 /* loadstring(s) */
-static int l_loadstring(lua_State *L) {
-  TValue *p = arg(L, 0);
-  top(L) = 0;
-  if (!p || p->tag != LUA_TSTRING) {
-    setnilvalue(res(L, 0));
-    setstrvalue(res(L, 1), intern_string(L, "not a string", 12));
-    top(L) = 2;
-    return 2;
-  }
-  setstrvalue(res(L, 0), p->u.s);
-  setstrvalue(res(L, 1), intern_string(L, "loadstring not implemented", 25));
-  top(L) = 2;
-  return 2;
-}
-
-/* load(s [, name]) */
+/* FEATURE: load(s) / loadstring(s) return a callable chunk function
+ * (were stubs returning the source string). */
 static int l_load(lua_State *L) {
   TValue *p = arg(L, 0);
+  T_String *s = (p && p->tag == LUA_TSTRING) ? p->u.s : NULL;
   top(L) = 0;
-  if (!p || p->tag != LUA_TSTRING) {
+  if (!s) {
     setnilvalue(res(L, 0));
-    setstrvalue(res(L, 1), intern_string(L, "not a string", 12));
+    setstrvalue(res(L, 1), intern_string(L, "load: source must be a string", 29));
     top(L) = 2;
     return 2;
   }
-  setstrvalue(res(L, 0), p->u.s);
-  setstrvalue(res(L, 1), intern_string(L, "load not implemented", 22));
-  top(L) = 2;
-  return 2;
+  T_Closure *cl = pfk_compile_closure(L, s->data, s->len, "=load");
+  if (!cl) {
+    setnilvalue(res(L, 0));
+    setstrvalue(res(L, 1), intern_string(L, "load: compile error", 19));
+    top(L) = 2;
+    return 2;
+  }
+  setclvalue(res(L, 0), cl);
+  top(L) = 1;
+  return 1;
+}
+static int l_loadstring(lua_State *L) { return l_load(L); }
+
+/* Read a whole file; returns malloc'd buffer or NULL. */
+static char *read_file_all(const char *path, size_t *outlen) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+  long sz = ftell(f);
+  if (sz < 0 || sz > (64L << 20)) { fclose(f); return NULL; }
+  fseek(f, 0, SEEK_SET);
+  char *buf = (char *)malloc((size_t)sz + 1);
+  if (!buf) { fclose(f); return NULL; }
+  size_t got = fread(buf, 1, (size_t)sz, f);
+  fclose(f);
+  buf[got] = 0;
+  *outlen = got;
+  return buf;
+}
+
+/* Run closure `cl` (0 args) protected; on error re-raise. Results are
+ * left in stack[0..n). */
+static int run_chunk(lua_State *L, T_Closure *cl) {
+  top(L) = 0;
+  setclvalue(&stack(L)[0], cl);
+  top(L) = 1;
+  int r = pfk_pcall_staged(L, 0);
+  if (stack(L)[0].tag == LUA_TBOOLEAN && !stack(L)[0].u.b) {
+    TValue e = stack(L)[1];
+    top(L) = 0;
+    pfk_throw(L, &e);
+  }
+  /* drop the leading `true` */
+  for (int i = 1; i < r; i++) stack(L)[i - 1] = stack(L)[i];
+  top(L) = r - 1;
+  return r - 1;
+}
+
+/* FEATURE: dofile(path) — compile and run a file, return its results. */
+static int l_dofile(lua_State *L) {
+  TValue *p = arg(L, 0);
+  if (!p || p->tag != LUA_TSTRING) { top(L) = 0; pfk_throw_msg(L, "dofile: path must be a string"); }
+  char path[1024];
+  snprintf(path, sizeof(path), "%s", p->u.s->data);
+  size_t len;
+  char *src = read_file_all(path, &len);
+  if (!src) {
+    char m[1100];
+    snprintf(m, sizeof(m), "cannot open file '%s'", path);
+    top(L) = 0;
+    pfk_throw_msg(L, m);
+  }
+  T_Closure *cl = pfk_compile_closure(L, src, len, strdup(path));
+  /* source text must outlive the proto only for names; constants are
+   * interned, so the buffer can be freed. */
+  free(src);
+  if (!cl) { top(L) = 0; pfk_throw_msg(L, "dofile: compile error"); }
+  return run_chunk(L, cl);
+}
+
+/* FEATURE: require(name) — Lua-style module loader.
+ *   Search: ./NAME.pfk, ./NAME/init.pfk, then each `;`-separated
+ *   template in package.path / PFK_PATH (`?` replaced by NAME, with
+ *   dots in NAME mapped to '/').  Result cached in package.loaded[name]
+ *   (a module returning nothing caches `true`).  Cycles raise an error
+ *   instead of recursing forever. */
+static T_Table *get_subtable(lua_State *L, T_Table *t, const char *name) {
+  TValue k, v;
+  setstrvalue(&k, intern_string(L, name, (unsigned int)strlen(name)));
+  table_get(L, t, &k, &v);
+  if (v.tag == LUA_TTABLE) return v.u.tab;
+  return NULL;
+}
+static int l_require(lua_State *L) {
+  TValue *p = arg(L, 0);
+  if (!p || p->tag != LUA_TSTRING) { top(L) = 0; pfk_throw_msg(L, "require: module name must be a string"); }
+  T_String *modname = p->u.s;
+  T_Table *pkg = get_subtable(L, L->gtable, "package");
+  T_Table *loaded = pkg ? get_subtable(L, pkg, "loaded") : NULL;
+  TValue key; setstrvalue(&key, modname);
+  if (loaded) {
+    TValue cached; table_get(L, loaded, &key, &cached);
+    if (cached.tag != LUA_TNIL) {
+      if (cached.tag == LUA_TLIGHTUSERDATA) {
+        char m[300];
+        snprintf(m, sizeof(m), "require: loop detected while loading module '%s'", modname->data);
+        top(L) = 0;
+        pfk_throw_msg(L, m);
+      }
+      top(L) = 0; *res(L, 0) = cached; top(L) = 1; return 1;
+    }
+  }
+  char rel[512];
+  snprintf(rel, sizeof(rel), "%s", modname->data);
+  for (char *q = rel; *q; q++) if (*q == '.') *q = '/';
+  /* template list: package.path, else PFK_PATH, else default */
+  const char *tpl = NULL;
+  if (pkg) {
+    TValue pk, pv; setstrvalue(&pk, intern_string(L, "path", 4));
+    table_get(L, pkg, &pk, &pv);
+    if (pv.tag == LUA_TSTRING) tpl = pv.u.s->data;
+  }
+  if (!tpl) tpl = getenv("PFK_PATH");
+  if (!tpl) tpl = "./?.pfk;./?/init.pfk;./?.lua";
+  char path[1024];
+  char *src = NULL; size_t len = 0;
+  const char *s = tpl;
+  while (*s && !src) {
+    const char *e = strchr(s, ';');
+    size_t seglen = e ? (size_t)(e - s) : strlen(s);
+    size_t o = 0;
+    for (size_t i = 0; i < seglen && o + 1 < sizeof(path); i++) {
+      if (s[i] == '?') {
+        size_t rl = strlen(rel);
+        if (o + rl + 1 >= sizeof(path)) break;
+        memcpy(path + o, rel, rl); o += rl;
+      } else path[o++] = s[i];
+    }
+    path[o] = 0;
+    if (o) src = read_file_all(path, &len);
+    s = e ? e + 1 : s + seglen;
+  }
+  if (!src) {
+    char m[700];
+    snprintf(m, sizeof(m), "module '%s' not found (searched: %s)", modname->data, tpl);
+    top(L) = 0;
+    pfk_throw_msg(L, m);
+  }
+  T_Closure *cl = pfk_compile_closure(L, src, len, strdup(path));
+  free(src);
+  if (!cl) { top(L) = 0; pfk_throw_msg(L, "require: compile error"); }
+  /* mark as loading (sentinel) for cycle detection */
+  if (loaded) {
+    TValue sent; sent.tag = LUA_TLIGHTUSERDATA; sent.u.tab = NULL;
+    table_set(L, loaded, &key, &sent);
+  }
+  int n = run_chunk(L, cl);
+  TValue result;
+  if (n >= 1 && stack(L)[0].tag != LUA_TNIL) result = stack(L)[0];
+  else setbvalue(&result, 1);
+  if (loaded) table_set(L, loaded, &key, &result);
+  top(L) = 0;
+  *res(L, 0) = result;
+  top(L) = 1;
+  return 1;
 }
 
 /* ---------- PFK sugar helpers ---------- */
@@ -594,6 +736,25 @@ void luaopen_base(lua_State *L) {
   set_cfunc_global(L, "rawequal", l_rawequal);
   set_cfunc_global(L, "loadstring", l_loadstring);
   set_cfunc_global(L, "load", l_load);
+  set_cfunc_global(L, "dofile", l_dofile);
+  set_cfunc_global(L, "require", l_require);
+  {
+    /* package = { loaded = {}, path = PFK_PATH or default } */
+    TValue pk, pv, lk, lv, ptk, ptv;
+    T_Table *pkg = (T_Table *)calloc(1, sizeof(T_Table));
+    T_Table *ld = (T_Table *)calloc(1, sizeof(T_Table));
+    settabvalue(&pv, pkg);
+    settabvalue(&lv, ld);
+    setstrvalue(&pk, intern_string(L, "package", 7));
+    setstrvalue(&lk, intern_string(L, "loaded", 6));
+    table_set(L, pkg, &lk, &lv);
+    const char *pp = getenv("PFK_PATH");
+    if (!pp) pp = "./?.pfk;./?/init.pfk;./?.lua";
+    setstrvalue(&ptk, intern_string(L, "path", 4));
+    setstrvalue(&ptv, intern_string(L, pp, (unsigned int)strlen(pp)));
+    table_set(L, pkg, &ptk, &ptv);
+    table_set(L, L->gtable, &pk, &pv);
+  }
 
   /* PFK sugar helpers */
   set_cfunc_global(L, "pfkglobal", l_pfkglobal);

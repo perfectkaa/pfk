@@ -284,6 +284,9 @@ void pfk_throw(lua_State *L, const TValue *err) __attribute__((noreturn));
 void pfk_throw_msg(lua_State *L, const char *msg) __attribute__((noreturn));
 /* Protected call of staged f (stack[0]) with args stack[1..nargs]. */
 int pfk_pcall_staged(lua_State *L, int nargs);
+/* Compile source to a callable chunk closure without touching the
+ * stack (lcompile.c).  Used by load/dofile/require. */
+T_Closure *pfk_compile_closure(lua_State *L, const char *src, size_t len, const char *name);
 
 /* Goroutine spawn helper (lvm.c): enqueue `fcl` + args (already staged
  * in the C-call staging region) on the shared M:N worker pool.  The

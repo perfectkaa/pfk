@@ -39,6 +39,13 @@ typedef struct PfkJmp { jmp_buf b; struct PfkJmp *prev; TValue err; } PfkJmp;
 static __thread PfkJmp *g_errjmp = NULL;
 static __thread int g_frame_end = PFK_CSTAGE + 264;
 static __thread int g_calldepth;   /* defined here so pcall can restore it */
+static __thread char *g_stack_origin = NULL;
+#ifndef PFK_CSTACK_BUDGET
+/* main thread: 8MB typical; goroutine workers: see pool attr (1MB+).
+ * 6MB on main, workers reset origin per job and are protected by the
+ * depth guard + their own budget below. */
+#define PFK_CSTACK_BUDGET (6L * 1024 * 1024)
+#endif
 
 #ifndef LUA_ERRRUN
 #define LUA_ERRRUN 2
@@ -571,7 +578,16 @@ static void pool_init(lua_State *parent) {
     g_workers[i].L->registry = parent->registry;
     g_workers[i].L->strpool  = parent->strpool;
     g_workers[i].L->strpoolsize = parent->strpoolsize;
-    if (pthread_create(&g_workers[i].th, NULL, worker_trampoline, &g_workers[i]) == 0)
+    /* Explicit 8MB worker stack so the C-stack budget guard
+     * (PFK_CSTACK_BUDGET) is valid on workers too (Android default
+     * thread stacks are ~1MB: deep recursion in a goroutine could
+     * segfault before the guard fired). */
+    pthread_attr_t wattr;
+    pthread_attr_init(&wattr);
+    pthread_attr_setstacksize(&wattr, 8u * 1024 * 1024);
+    int pc_ = pthread_create(&g_workers[i].th, &wattr, worker_trampoline, &g_workers[i]);
+    pthread_attr_destroy(&wattr);
+    if (pc_ == 0)
       g_workers[i].started = 1;
     else
       g_workers[i].started = 0;
@@ -761,6 +777,19 @@ static T_Closure *snapshot_closure(T_Closure *cl) {
 static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs);
 static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresults) {
   (void)nresults;
+  /* Also bound REAL C-stack usage: frame size varies with build flags
+   * (ASan/-O0 frames are several KB) and goroutine worker threads have
+   * smaller stacks than main, so a fixed depth alone could still
+   * segfault.  Budget: PFK_CSTACK_BUDGET bytes below the first frame. */
+  {
+    char probe;
+    if (!g_stack_origin) g_stack_origin = &probe;
+    long used = (long)(g_stack_origin - &probe);
+    if (used < 0) used = -used;
+    if (used > PFK_CSTACK_BUDGET) {
+      pfk_throw_msg(L, "stack overflow (C stack budget exceeded)");
+    }
+  }
   if (++g_calldepth > PFK_MAX_CALLDEPTH) {
     g_calldepth--;
     /* BUGFIX: was exit(1) — now a catchable error */

@@ -2001,6 +2001,21 @@ static void ensure_stack_size(lua_State *L, int need) {
   }
 }
 
+static __thread int g_compile_only = 0;
+static __thread T_Closure *g_compile_result = NULL;
+
+/* Compile `src` into a closure WITHOUT touching the VM stack (safe to
+ * call from inside a running chunk: load/dofile/require).  The chunk
+ * runs as an ordinary 0-arg Lua function. */
+T_Closure *pfk_compile_closure(lua_State *L, const char *src, size_t len, const char *name) {
+  int saved = g_compile_only;
+  g_compile_only = 1;
+  g_compile_result = NULL;
+  compile_push(L, src, len, name);
+  g_compile_only = saved;
+  return g_compile_result;
+}
+
 int compile_push(lua_State *L, const char *src, size_t len, const char *name) {
   Compiler comp;
   memset(&comp, 0, sizeof(comp));
@@ -2058,6 +2073,11 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name) {
   cl->u.l.p = p;
   cl->u.l.nup = 0;
   cl->u.l.upval = NULL;
+
+  if (g_compile_only) {          /* used by pfk_compile_closure() */
+    g_compile_result = cl;
+    return 0;
+  }
 
   /* Place the chunk closure at base=PFK_CSTAGE so its local registers
    * [PFK_CSTAGE ..] never collide with the C-call staging area [0 .. narg). */
