@@ -134,6 +134,10 @@ typedef struct {
   int freereg;   /* next free TEMPORARY register; always >= nlocals */
   int stop2;     /* extra block terminator (-1 = none); see parse_block_multi */
   int stop3;
+  /* break support: pending JMP indices for the innermost loops */
+  int *brk; int nbrk; int brkcap;
+  int loopdepth;
+  int loopbrk[64];   /* nbrk at loop entry, per depth */
 } Compiler;
 
 static Token peek(Compiler *c) {
@@ -328,19 +332,33 @@ static ExprResult parse_expr(Compiler *c) {
  * branch when R(a) is *true* we NOT first (as the old code did).  To
  * branch when R(a) is *false* we use OP_IF directly on R(a). */
 
+/* BUGFIX: the old codegen emitted the right operand BEFORE the branch
+ * and then fell through into `MOVE reg, left`, so `a or b` / `a and b`
+ * always produced `a` and never short-circuited.  Correct shape:
+ *
+ *   a or b:   reg = a
+ *             NOT t, reg ; IF t -> END      (t false  <=> a truthy)
+ *             <code for b> ; reg = b
+ *   END:
+ *
+ *   a and b:  reg = a
+ *             IF reg -> END                 (jumps when a is falsy)
+ *             <code for b> ; reg = b
+ *   END:
+ */
 static ExprResult parse_or(Compiler *c) {
   CodeGen *cg = &c->cg;
   ExprResult left = parse_and(c);
   while (peek(c).kind == T_OR) {
     advance(c);
-    ExprResult right = parse_and(c);
     int reg = fresh_reg(c);
-    /* `a or b`: if a is true -> a, else -> b */
-    int ifidx = cg_emit_rel(cg, OP_IF, left.reg);  /* jumps when a is false */
-    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
-    int else_code = cg->size;
     cg_emit(cg, MAKE_ABC(OP_MOVE, reg, left.reg, 0));
-    cg_patch_rel(cg, ifidx, else_code);
+    int t = fresh_reg(c);
+    cg_emit(cg, MAKE_ABC(OP_NOT, t, reg, 0));
+    int jend = cg_emit_rel(cg, OP_IF, t);       /* a truthy -> skip b */
+    ExprResult right = parse_and(c);
+    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    cg_patch_rel(cg, jend, cg->size);
     left.reg = reg;
   }
   return left;
@@ -351,18 +369,12 @@ static ExprResult parse_and(Compiler *c) {
   ExprResult left = parse_comparison(c);
   while (peek(c).kind == T_AND) {
     advance(c);
-    ExprResult right = parse_comparison(c);
     int reg = fresh_reg(c);
-    /* `a and b`: if a is false -> a, else -> b */
-    /* OP_IF branches when R is false; we want to branch when a is TRUE
-     * (to skip to b), so NOT first. */
-    int tmpreg = fresh_reg(c);
-    cg_emit(cg, MAKE_ABC(OP_NOT, tmpreg, left.reg, 0));
-    int ifidx = cg_emit_rel(cg, OP_IF, tmpreg);   /* jumps when a is false */
-    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
-    int else_code = cg->size;
     cg_emit(cg, MAKE_ABC(OP_MOVE, reg, left.reg, 0));
-    cg_patch_rel(cg, ifidx, else_code);
+    int jend = cg_emit_rel(cg, OP_IF, reg);     /* a falsy -> result a */
+    ExprResult right = parse_comparison(c);
+    cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
+    cg_patch_rel(cg, jend, cg->size);
     left.reg = reg;
   }
   return left;
@@ -989,6 +1001,28 @@ static ExprResult parse_match(Compiler *c) {
  * after it) into the then-branch of `if cond then ... else ... end`
  * statements without an else at the same nesting level. */
 static ExprResult parse_block(Compiler *c, TokKind until);
+
+/* ---- loop / break bookkeeping ---- */
+static void loop_enter(Compiler *c) {
+  if (c->loopdepth < 64) c->loopbrk[c->loopdepth] = c->nbrk;
+  c->loopdepth++;
+}
+static void loop_leave(Compiler *c, int end_target) {
+  c->loopdepth--;
+  int from = (c->loopdepth < 64) ? c->loopbrk[c->loopdepth] : c->nbrk;
+  for (int i = from; i < c->nbrk; i++)
+    cg_patch_rel(&c->cg, c->brk[i], end_target);
+  c->nbrk = from;
+}
+static void emit_break(Compiler *c) {
+  if (c->loopdepth <= 0) return;   /* break outside loop: ignore */
+  if (c->nbrk >= c->brkcap) {
+    c->brkcap = c->brkcap ? c->brkcap * 2 : 16;
+    c->brk = (int *)realloc(c->brk, sizeof(int) * c->brkcap);
+  }
+  c->brk[c->nbrk++] = cg_emit_rel(&c->cg, OP_JMP, 0);
+}
+
 static ExprResult parse_block_multi(Compiler *c, TokKind u1, TokKind u2, TokKind u3) {
   int s2 = c->stop2, s3 = c->stop3;
   c->stop2 = (int)u2;
@@ -1120,15 +1154,21 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       ExprResult cond = parse_expr(c);
       accept_colon_or_do(c); /* `while e:` (Python) or `while e do` */
       int ifidx = cg_emit_rel(cg, OP_IF, cond.reg);
+      loop_enter(c);
       parse_block(c, T_END);
+      match(c, T_END);             /* BUGFIX: consume terminator */
       int jmpback = cg_emit_rel(cg, OP_JMP, 0);
       int end = cg->size;          /* past the back-jump */
       cg_patch_rel(cg, ifidx, end);
       cg_patch_rel(cg, jmpback, start);
+      loop_leave(c, end);
     }
     else if (match(c, T_REPEAT)) {
       int start = cg->size;
+      loop_enter(c);
       parse_block(c, T_UNTIL);
+      match(c, T_UNTIL);           /* BUGFIX: was left in stream -> cond=nil -> infinite loop */
+      recycle_temps(c);
       ExprResult cond = parse_expr(c);
       /*
        * `repeat ... until cond` == `while not cond do ... end`.
@@ -1138,6 +1178,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
        */
       int ifidx = cg_emit_rel(cg, OP_IF, cond.reg);
       cg_patch_rel(cg, ifidx, start);
+      loop_leave(c, cg->size);
     }
     else if (match(c, T_FOR)) {
       Token nm = advance(c);
@@ -1186,24 +1227,40 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       }
       cg_emit(cg, MAKE_ABC(OP_MOVE, reg_hi, hi.reg, 0));
 
-      int start = cg->size;
-      parse_block(c, T_END);
-      /* ctrl = ctrl + step */
-      cg_emit(cg, MAKE_ABC(OP_ADD, reg_ctrl, reg_ctrl, reg_step));
-      /*
-       * Exit when `ctrl > hi`.  The VM's OP_IF branches on a FALSE
-       * operand, so we must invert the "keep looping" test: continue
-       * while `ctrl <= hi`, i.e. exit when `ctrl <= hi` is false.
-       * Compute `reg_tmp = NOT(ctrl > hi)` = (ctrl <= hi), then let
-       * OP_IF(reg_tmp) jump to end when that is false (ctrl > hi).
+      /* BUGFIX: the loop had no pre-test (`for i=5,1` ran once) and a
+       * negative step never terminated.  Sign-aware test, evaluated
+       * BEFORE every iteration:
+       *   test: zero = 0; pos = step > zero
+       *         IF pos -> neg_test
+       *           cont = ctrl <= hi ; JMP check
+       *   neg_test: cont = ctrl >= hi
+       *   check: IF cont -> END   (exit when cont false)
+       *   body ; ctrl += step ; JMP test
        */
-      cg_emit(cg, MAKE_ABC(OP_GT, reg_tmp, reg_ctrl, reg_hi));
-      cg_emit(cg, MAKE_ABC(OP_NOT, reg_tmp, reg_tmp, 0));
+      int reg_zero = c->nlocals++;
+      if (c->freereg < c->nlocals + 1) c->freereg = c->nlocals + 1;
+      {
+        int ci0 = cg_const_num(cg, 0.0);
+        cg_emit(cg, MAKE_ABx(OP_LOADK, reg_zero, ci0));
+      }
+      int test = cg->size;
+      cg_emit(cg, MAKE_ABC(OP_GT, reg_tmp, reg_step, reg_zero));
+      int jneg = cg_emit_rel(cg, OP_IF, reg_tmp);
+      cg_emit(cg, MAKE_ABC(OP_LE, reg_tmp, reg_ctrl, reg_hi));
+      int jchk = cg_emit_rel(cg, OP_JMP, 0);
+      cg_patch_rel(cg, jneg, cg->size);
+      cg_emit(cg, MAKE_ABC(OP_GE, reg_tmp, reg_ctrl, reg_hi));
+      cg_patch_rel(cg, jchk, cg->size);
       int jmpend = cg_emit_rel(cg, OP_IF, reg_tmp);
-      int jmpbody = cg_emit_rel(cg, OP_JMP, 0);
+      loop_enter(c);
+      parse_block(c, T_END);
+      match(c, T_END);              /* BUGFIX: consume terminator */
+      cg_emit(cg, MAKE_ABC(OP_ADD, reg_ctrl, reg_ctrl, reg_step));
+      int jback = cg_emit_rel(cg, OP_JMP, 0);
+      cg_patch_rel(cg, jback, test);
       int end = cg->size;
-      cg_patch_rel(cg, jmpbody, start);
       cg_patch_rel(cg, jmpend, end);
+      loop_leave(c, end);
       pop_scope(c);
     }
     else if (match(c, T_LET)) {
@@ -1290,7 +1347,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
       }
     }
     else if (match(c, T_BREAK)) {
-      /* no-op (simplified) */
+      emit_break(c);   /* BUGFIX: was a no-op (`while true do break end` hung) */
     }
     else if (match(c, T_GO)) {
       /* PFK 2.0: `go fn(a, b, ...)` — Go-style: `go` is a keyword that
@@ -1546,6 +1603,7 @@ int compile_push(lua_State *L, const char *src, size_t len, const char *name) {
   comp.freereg = 0;   /* temp pool starts at 0; fresh_reg keeps it above locals */
   comp.stop2 = -1;
   comp.stop3 = -1;
+  comp.brk = NULL; comp.nbrk = 0; comp.brkcap = 0; comp.loopdepth = 0;
 
   parse_block(&comp, T_EOF);
 

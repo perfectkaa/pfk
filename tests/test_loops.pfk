@@ -1,0 +1,59 @@
+-- Loops, break, and short-circuit logic.
+-- Run: ./pfk tests/test_loops.pfk </dev/null
+
+-- numeric for: pre-test (empty range must not run)
+local ran = 0
+for i = 5, 1 do ran = ran + 1 end
+if ran == 0 then print("for pretest: ok") else print("for pretest: FAIL") end
+
+-- negative step terminates
+local s = 0
+for i = 3, 1, -1 do s = s + i end
+if s == 6 then print("for negstep: ok") else print("for negstep: FAIL") end
+
+-- break in while / for
+local n = 0
+while true do
+  n = n + 1
+  if n >= 4 then break end
+end
+if n == 4 then print("while break: ok") else print("while break: FAIL") end
+
+local last = 0
+for i = 1, 10 do
+  if i == 3 then break end
+  last = i
+end
+if last == 2 then print("for break: ok") else print("for break: FAIL") end
+
+-- repeat .. until
+local r = 0
+repeat r = r + 1 until r >= 3
+if r == 3 then print("repeat: ok") else print("repeat: FAIL") end
+
+-- nested loops: inner `end` must not terminate the outer body
+local k = 0
+local inner = 0
+while k < 2 do
+  k = k + 1
+  for j = 1, 1 do inner = inner + 1 end
+end
+if k == 2 and inner == 2 then print("nested: ok") else print("nested: FAIL") end
+
+-- and / or short-circuit values
+local a = nil or 5
+local b = true and 7
+local c = false or nil
+local d = 1 and nil
+if a == 5 and b == 7 and c == nil and d == nil then
+  print("and/or: ok")
+else
+  print("and/or: FAIL")
+end
+
+-- right side must not evaluate when short-circuited
+local t = nil
+local x = t and t.x
+if x == nil then print("short-circuit: ok") else print("short-circuit: FAIL") end
+
+print("loops: done")
