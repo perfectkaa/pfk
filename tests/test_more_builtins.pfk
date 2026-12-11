@@ -1,0 +1,46 @@
+-- Additional verification: builtins + syntax from commit 9359819
+assert(string.reverse("abc") == "cba")
+assert(string.trim("  hi  ") == "hi")
+assert(string.startswith("hello", "he") == true)
+assert(string.startswith("hello", "lo") == false)
+assert(string.endswith("hello", "lo") == true)
+assert(string.endswith("hello", "he") == false)
+
+local p = table.pack(10, 20, 30)
+assert(p.n == 3)
+assert(p[1] == 10 and p[2] == 20 and p[3] == 30)
+
+assert(math.clamp(15, 0, 10) == 10)
+assert(math.clamp(-5, 0, 10) == 0)
+assert(math.clamp(5, 0, 10) == 5)
+assert(clamp(15, 0, 10) == 10)
+assert(math.tau > 6.28 and math.tau < 6.29)
+
+if math.pi ~= nil then
+  assert(math.deg(math.pi) > 179 and math.deg(math.pi) < 181)
+  assert(math.rad(180) > 3.14 and math.rad(180) < 3.15)
+end
+
+if utf8 ~= nil and utf8.char ~= nil then
+  assert(utf8.char(65) == "A")
+end
+
+local add1 = fn(x) => x + 1
+assert(add1(41) == 42)
+local add2 = fn(x) -> x + 2
+assert(add2(40) == 42)
+
+y := 7
+assert(y == 7)
+
+local r = 0
+if false then
+  r = 1
+elif true then
+  r = 2
+else
+  r = 3
+end
+assert(r == 2)
+
+print("test_more_builtins OK")
