@@ -5,10 +5,10 @@
 
 ## Steps
 
-1. [ ] Add cipher_encode_text/cipher_decode_text helpers in src/lstrlib.c ([PFK] prefix + one [xHH] token per raw byte, ws-tolerant, case-insensitive hex)
-2. [ ] Wire v3 into cipher_text_has_magic + cipher_decrypt_text; make Encrypt/EncryptFile emit v3 text instead of raw binary
-3. [ ] Update/create tests asserting exact [PFK][x89]... shape, length, roundtrip, tamper, legacy v1/v2 compat
-4. [ ] Build, run make test, update docs/SYNTAX.md, commit + push to github
+1. [x] Add cipher_encode_text/cipher_decode_text helpers in src/lstrlib.c ([PFK] prefix + one [xHH] token per raw byte, ws-tolerant, case-insensitive hex)
+2. [x] Wire v3 into cipher_text_has_magic + cipher_decrypt_text; make Encrypt/EncryptFile emit v3 text instead of raw binary
+3. [x] Update/create tests asserting exact [PFK][x89]... shape, length, roundtrip, tamper, legacy v1/v2 compat
+4. [x] Build, run make test, update docs/SYNTAX.md, commit + push to github
 
 ## Notes
 
