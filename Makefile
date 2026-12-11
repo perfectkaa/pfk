@@ -21,9 +21,16 @@ JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 .DEFAULT_GOAL := all
 all: $(BIN)
 
-# Default build: all modules (coro, web, ai).
-SRCS := $(wildcard $(SRC_DIR)/*.c)
-OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
+# Default build: all modules from every source subdirectory.
+# Source is organised by domain:
+#   src/compiler/  front-end  : lex -> compile -> state/dump
+#   src/core/      runtime    : api/table/string/vm
+#   src/lib/       stdlib     : base/math/string/tab/io/os builtins
+#   src/net/       sockets    : http requests + web server
+#   src/export/    embedder   : C API + bytecode dump/load
+#   src/*.c        top-level  : main entry + coroutine engine
+SRCS := $(shell find $(SRC_DIR) -type f -name '*.c' 2>/dev/null | sort)
+OBJS := $(SRCS:$(SRC_DIR)/%.c=$(OBJ_DIR)/%.o)
 
 .PHONY: all clean test fast slim phone
 
@@ -31,9 +38,15 @@ $(BIN): $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS)
 
 # Parallel by default (make -j).  The previous "stuck" serial link is
-# what overheated the phone; -j$(JOBS) spreads the 20 object compiles
+# what overheated the phone; -j$(JOBS) spreads the object compiles
 # across all cores and finishes in a few seconds.
+# Pattern stems keep their src/ prefix so nested paths like
+# build/compiler/lcompile.o map back to src/compiler/lcompile.c.
+# Each compile creates its own output dir ($(@D)) first: with a
+# parallel build this is more reliable than one shared order-only
+# prereq that other jobs can race past.
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
+	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
 $(OBJ_DIR):

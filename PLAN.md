@@ -1,18 +1,21 @@
-# Plan: Tambah 12 built-in baru yang berguna dan konsisten dengan konvensi stack PFK, lalu test + docs
+# Plan: Reorganize src/ into logical subdirectories for better maintainability
 
-**Created:** 2026-12-11T11:30:15.877Z
+**Created:** 2026-12-11T13:08:06.577Z
 **Agent:** Orchestrator
 
 ## Steps
 
-1. [ ] 1. Baca sisa lbaselib.c (tostring/tonumber) & tail luaopen_table/luaopen_string untuk integrasi bersih
-2. [ ] 2. Implementasi math: lcm, gcd, degrees/radians alias sudah ada -> gcd/lcm
-3. [ ] 3. Implementasi os: now (epoch float), sleep, hostname, getcwd
-4. [ ] 4. Implementasi table: keys, values, filter, map
-5. [ ] 5. Implementasi base global: type2(v)->string, unpack, shallowcopy, isnumber, isstring, isboolean, isnil, isfunction, istable, isinteger
-6. [ ] 6. Build + tulis tests/test_builtins3.pfk + daftarkan di Makefile
-7. [ ] 7. Update docs/SYNTAX.md stdlib tables
-8. [ ] 8. make test penuh, commit, push
+1. [ ] Create src/core/, src/compiler/, src/lib/, src/net/, src/export/ directories
+2. [ ] Move core files: lapi.c, lvm.c, lmathlib.c, ldebuglib.c -> src/core/
+3. [ ] Move compiler files: lcompile.c, lstate.c -> src/compiler/
+4. [ ] Move lib files: lbaselib.c, lbiolib.c, loslib.c, lstrlib.c -> src/lib/
+5. [ ] Move net files: lbionet.c, lweb.c -> src/net/
+6. [ ] Move export files: ldump.c, lai.c -> src/export/
+7. [ ] Keep in root: lmain.c, lcorolib.c, lcoro2.c
+8. [x] ✅ Update Makefile to include path changes
+9. [x] ✅ Verify compilation with verify_project
+10. [x] ✅ Run tests to ensure nothing broken
+11. [x] ✅ Commit and push
 
 ## Notes
 
