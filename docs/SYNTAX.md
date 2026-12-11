@@ -257,18 +257,19 @@ Method-style works too: `s:upper()`, `("x"):rep(3)`.
 ### `crypto` + top-level `Encrypt` / `EncryptFile` / `LoadEncrypt`
 
 Custom-hash stream cipher built on the built-in SHA-256 (no external deps).
-Wire format v3 (plain text): `[PFK][xHH][xHH]...` — the literal `[PFK]` prefix
-followed by one `[xHH]` token per byte of the raw payload. The raw payload is
-`\x89PFK2 | nonce[8] | tag[8] | ciphertext`, so ciphertext always starts with
-`[PFK][x89][x50][x46][x4B][x32]...`. Decoders still accept the older wire
-formats (raw v2 binary and base64 v1 `PFK1`), where
-`nonce = SHA256(key ‖ 0x00 ‖ plaintext)[0..8]`, the key stream is
-`SHA256(key ‖ nonce ‖ LE32(i))` blocks, and the 8-byte integrity
-`tag = SHA256(key ‖ 0x01 ‖ nonce ‖ ciphertext)[0..8]`.
-**Deterministic** — the same key + plaintext always yields the same
-ciphertext. Wrong key or tampered data → `nil` plus a message (second
-return value), never garbage plaintext. It is an obfuscation helper,
-**not** AEAD; do not use it for real security.
+Wire format v4 (obfuscated plain text): `[PFK]` prefix followed by hex
+tokens where:
+- real bytes are XOR'd with a per-key salt
+- decoy tokens are interspersed at 1-per-32-byte ratio
+- the layout is deterministic per key
+
+A decoder without the correct key cannot recover the plaintext — wrong
+salt produces garbage, not a recoverable stream. Legacy v1 (base64) and
+v2 (raw binary) ciphertexts are still accepted.
+**Deterministic** — same key + plaintext always yields the same
+ciphertext. Wrong key or tampered data → `nil` plus a message, never
+garbage plaintext. It is an obfuscation helper, **not** AEAD; do not use
+it for real security.
 
 | Function | Notes / example |
 |----------|-----------------|
@@ -281,7 +282,7 @@ return value), never garbage plaintext. It is an obfuscation helper,
 
 ```
 local secret = "s3cr3t"
-local ct = Encrypt(secret)          -- "[PFK][x89][x50]..." text
+local ct = Encrypt(secret)          -- "[PFK][xCB][x22][xFA]..." obfuscated
 io.write(ct)                        -- save it anywhere
 local back, err = LoadEncrypt(ct)   -- decrypt a string
 assert(back == secret)

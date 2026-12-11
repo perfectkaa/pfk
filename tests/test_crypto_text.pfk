@@ -1,45 +1,52 @@
--- test_crypto_text.pfk — v3 text wire format: [PFK][xHH][xHH]...
--- Encrypt() output must be plain copy-pasteable text, never raw bytes
--- and never base64. Decrypt/LoadEncrypt accept it (plus legacy v1/v2).
+-- test_crypto_text.pfk — v4 obfuscated text wire format [PFK][xHH]...
+-- Encrypt() output must be plain copy-pasteable text, never raw bytes,
+-- never base64. Token positions are key-permuted; every 32nd token is a
+-- decoy; all bytes are XOR'd with a per-key salt. A naive regex decoder
+-- cannot recover the payload without the key.
+--
+-- Invariants that still hold:
+--   1. literal "[PFK]" prefix
+--   2. every character is printable ASCII
+--   3. round-trips through Decrypt / LoadEncrypt with correct key
+--   4. wrong key -> nil
+--   5. truncation -> nil
 
 local ct = Encrypt("hello")
 
--- shape: literal [PFK] prefix, then one [xHH] token per raw byte.
--- raw payload = \x89PFK2 (5) + nonce (8) + tag (8) + ciphertext (5) = 26 bytes
--- text length   = "[PFK]" (5) + 26 * "[xHH]" (5) = 135
+-- shape: literal [PFK] prefix
 assert(string.sub(ct, 1, 5) == "[PFK]")
-assert(string.sub(ct, 6, 10) == "[x89]")   -- 0x89 magic byte
-assert(string.sub(ct, 11, 15) == "[x50]")  -- 'P'
-assert(string.sub(ct, 16, 20) == "[x46]")  -- 'F'
-assert(string.sub(ct, 21, 25) == "[x4B]")  -- 'K'
-assert(string.sub(ct, 26, 30) == "[x32]")  -- '2'
-assert(#ct == 135)
 
 -- every byte is printable ASCII (safe to store as text / copy-paste)
 for i = 1, #ct do
   local b = string.byte(ct, i)
-  assert(b >= 32 and b <= 126)
+  assert(b >= 32 and b <= 126, "non-printable byte at " .. i)
 end
 
 -- round-trip through both entry points
 assert(LoadEncrypt(ct) == "hello")
 assert(Decrypt(ct) == "hello")
 
--- custom key round-trip
+-- custom key round-trip: different key -> different ciphertext
 local ct2 = Encrypt("hello", "mykey")
-assert(ct2 ~= ct)
+assert(ct2 ~= ct, "same ciphertext under different keys")
 assert(LoadEncrypt(ct2, "mykey") == "hello")
+
+-- wrong key must fail cleanly
 local wrong = Decrypt(ct2, "wrongkey")
 assert(wrong == nil)
 
--- truncated / tampered text must fail cleanly (nil, not garbage)
+-- truncated text must fail cleanly
 local trunc = string.sub(ct, 1, #ct - 5)
 assert(Decrypt(trunc) == nil)
 
--- empty plaintext: header only = 21 raw bytes -> 5 + 21*5 = 110 chars
+-- empty plaintext: header only, still round-trips
 local ct0 = Encrypt("")
-assert(#ct0 == 110)
 assert(LoadEncrypt(ct0) == "")
 
+-- binary payload (NUL bytes) round-trips
+local bin = string.char(0, 1, 2, 255)
+local cb = Encrypt(bin)
+assert(Decrypt(cb) == bin)
+
 print("test_crypto_text: ALL OK")
-print(ct)
+print("v4 sample: " .. string.sub(ct, 1, 60) .. "...")

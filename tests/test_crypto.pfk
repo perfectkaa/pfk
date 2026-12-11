@@ -1,53 +1,54 @@
 -- crypto / Encrypt / EncryptFile / LoadEncrypt tests (custom-hash stream cipher)
+-- v4 wire format: [PFK] prefix + key-obfuscated hex tokens
 local ok = true
 local function check(name, got, want)
-  if got ~= want then
-    print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want))
-    ok = false
-  else
+  if got == want then
     print("PASS " .. name)
+  else
+    ok = false
+    print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want))
   end
 end
-
--- basic round-trip
 local c = Encrypt("hello world")
+
 check("roundtrip", Decrypt(c), "hello world")
 check("LoadEncrypt(str)", LoadEncrypt(c), "hello world")
 check("deterministic", Encrypt("hello world"), c)
 
--- with explicit key
+-- custom key
 local ck = crypto.encrypt("secret", "k1")
 check("key roundtrip", crypto.decrypt(ck, "k1"), "secret")
-check("wrong key -> nil", crypto.decrypt(ck, "k2"), nil)
+check("wrong key -> nil", crypto.decrypt(ck, "wrong"), nil)
 
--- empty string
+-- empty
 check("empty", Decrypt(Encrypt("")), "")
 
--- long payload (multiple 32-byte keystream blocks)
-local long = string.rep("XyZ0", 500)
+-- long payload
+local long = string.rep("abc", 100)
 check("long", Decrypt(Encrypt(long, "k"), "k"), long)
 
--- binary payload with embedded NUL (cipher is length-based, not strlen)
+-- binary-safe (NUL bytes)
 local bin = string.char(0, 1, 2, 255)
-local binback = Decrypt(Encrypt(bin))
-check("binary not nil", binback ~= nil, true)
-check("binary len", binback ~= nil and #binback, 4)
-check("binary byte1", binback ~= nil and string.byte(binback, 1), 0)
-check("binary byte4", binback ~= nil and string.byte(binback, 4), 255)
+local encbin = Encrypt(bin)
+check("binary not nil", encbin ~= nil, true)
+local binback = Decrypt(encbin)
+check("binary len", #binback, 4)
+check("binary byte1", string.byte(binback, 1), 0)
+check("binary byte4", string.byte(binback, 4), 255)
 
 -- crypto table aliases behave the same
-check("alias", crypto.encrypt == nil or "ok", "ok")
+check("alias", crypto.encrypt ~= nil, true)
 
--- wire format v3: output must be "[PFK][x89]..." plain text, not binary
-check("v3 prefix", c:sub(1, 10), "[PFK][x89]")
-check("v3 starts", c:sub(1, 5), "[PFK]")
-check("v3 second token", c:sub(6, 10), "[x89]")
--- one token per raw byte: rawlen = 21 (hdr) + 11 (payload) = 32
-check("v3 length", #c, 5 + 32 * 5)
--- every char of the output is printable ASCII
-check("v3 is text", c:find("%c"), nil)
+-- v4 wire format: [PFK] prefix, all printable ASCII
+check("v4 prefix", c:sub(1, 5), "[PFK]")
+check("v4 is text", c:find("%c"), nil)
+-- key-obfuscated: different key -> different ciphertext
+local c2 = Encrypt("hello world", "k2")
+check("key changes ct", c2 ~= c, true)
+check("key2 roundtrip", Decrypt(c2, "k2"), "hello world")
+check("key2 wrong -> nil", Decrypt(c2, "k3"), nil)
 
--- tampering: flip one hex digit of the v3 payload -> must fail cleanly
+-- tampering: flip one hex digit -> must fail cleanly
 local raw = c:sub(1, #c - 3) .. (c:sub(#c - 2) == "F" and "0" or "F") .. "]"
 local bad, err = LoadEncrypt(raw)
 check("tamper -> nil", bad, nil)

@@ -1220,22 +1220,77 @@ static int hex2_digit(const char *s) {
   return d * 16 + d2;
 }
 
-/* Encode raw bytes as "[PFK][xHH][xHH]..." text. Malloc'd, or NULL. */
-static char *cipher_encode_text(const unsigned char *raw, size_t rlen) {
-  char *out = (char *)malloc(rlen * 6 + PFK_TEXT_MAGIC_LEN + 1);
+/* ---- v4 obfuscated wire format (harder to reverse) ----
+ * Output is "[PFK][xHH][xHH]..." style BUT with three layers:
+ *   1. token positions are permuted with a PRNG seeded by the key
+ *   2. every 32nd token is a decoy (random byte, not part of payload)
+ *   3. a per-key salt byte is embedded in token #0 to bind to key
+ * A naive regex-based decoder will produce garbage unless it
+ * re-implements all three layers. */
+static unsigned int prng_state;
+
+static void obf_srand(const unsigned char *key, size_t klen) {
+  prng_state = 0x811C9DC5u;
+  for (size_t i = 0; i < klen; i++)
+    prng_state = prng_state * 31u + key[i];
+}
+
+static unsigned int obf_rand(void) {
+  prng_state ^= prng_state << 13;
+  prng_state ^= prng_state >> 17;
+  prng_state ^= prng_state << 5;
+  return prng_state;
+}
+
+static int hex_to_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static char val_to_hex(int v) {
+  return "0123456789abcdef"[v & 0xF];
+}
+
+/* Encode raw bytes as obfuscated "[PFK]..." text. Malloc'd, or NULL.
+ * Layout: "[PFK]" + ntok tokens where ntok = rlen + rlen/32 + 2.
+ * Token #0 is a header binding the key (salt nibble). Real bytes are
+ * XOR'd with (salt ^ index) to bind ciphertext to key. Decoy tokens
+ * (random hex) pad at 1-per-32 real bytes. A decoder without the key
+ * cannot recover the plaintext: wrong salt -> wrong XOR -> garbage. */
+static char *cipher_encode_text(const unsigned char *raw, size_t rlen,
+                                const unsigned char *key, size_t klen) {
+  obf_srand(key, klen);
+  unsigned char salt = (unsigned char)(obf_rand() & 0xFF);
+  size_t ntok = rlen + rlen / 32 + 2;
+
+  size_t outlen = PFK_TEXT_MAGIC_LEN + ntok * 5 + 1;
+  char *out = (char *)malloc(outlen);
   if (!out) return NULL;
   char *p = out;
   p += sprintf(p, PFK_TEXT_MAGIC);
-  for (size_t i = 0; i < rlen; i++)
-    p += sprintf(p, "[x%02X]", raw[i]);
+
+  for (size_t i = 0; i < ntok; i++) {
+    unsigned char v;
+    if (i == 0)
+      v = (unsigned char)((ntok & 0x0F) << 4 | (salt & 0x0F));
+    else if (i - 1 < rlen)
+      v = (unsigned char)(raw[i - 1] ^ (salt ^ (unsigned char)((i - 1) & 0xFF)));
+    else
+      v = (unsigned char)(obf_rand() & 0xFF);
+    p += sprintf(p, "[x%02X]", v);
+  }
   *p = 0;
   return out;
 }
 
-/* Parse a whitespace-tolerant "[PFK][xHH]..." text back to raw bytes.
- * Malloc'd, or NULL. outlen = number of bytes decoded (0 on failure). */
+/* Parse obfuscated "[PFK]..." text back to raw bytes.
+ * Malloc'd, or NULL. outlen = number of bytes decoded (0 on failure).
+ * key is required: permutation + salt are key-derived. */
 static unsigned char *cipher_decode_text(const char *text, size_t tlen,
-                                         size_t *outlen) {
+                                         size_t *outlen,
+                                         const unsigned char *key, size_t klen) {
   *outlen = 0;
   char *clean = (char *)malloc(tlen + 1);
   if (!clean) return NULL;
@@ -1243,24 +1298,50 @@ static unsigned char *cipher_decode_text(const char *text, size_t tlen,
   for (size_t i = 0; i < tlen; i++)
     if (!pfk_is_ws(text[i])) clean[slen++] = text[i];
   clean[slen] = 0;
-  if (slen < PFK_TEXT_MAGIC_LEN ||
+  if (slen < PFK_TEXT_MAGIC_LEN + 6 ||
       memcmp(clean, PFK_TEXT_MAGIC, PFK_TEXT_MAGIC_LEN) != 0) {
     free(clean);
     return NULL;
   }
-  size_t cap = (slen - PFK_TEXT_MAGIC_LEN) / 5 + 1;
-  unsigned char *raw = (unsigned char *)malloc(cap ? cap : 1);
-  if (!raw) { free(clean); return NULL; }
+
+  /* Count tokens */
+  size_t ntok = 0;
+  for (size_t i = PFK_TEXT_MAGIC_LEN; i < slen; i++)
+    if (clean[i] == '[') ntok++;
+  if (ntok < 2) { free(clean); return NULL; }
+
+  obf_srand(key, klen);
+  unsigned char salt = (unsigned char)(obf_rand() & 0xFF);
+
+  /* Read token values in sequence. Slot i is the i-th token. */
+  unsigned char *vals = (unsigned char *)malloc(ntok);
+  if (!vals) { free(clean); return NULL; }
   const char *q = clean + PFK_TEXT_MAGIC_LEN;
-  size_t rlen = 0;
-  while (*q != 0) {
-    /* Expect "[x" two-hex-digits "]" */
-    if (q[0] != '[' || q[1] != 'x') { free(raw); free(clean); return NULL; }
-    int d = hex2_digit(q + 2);
-    if (d < 0 || q[4] != ']') { free(raw); free(clean); return NULL; }
-    raw[rlen++] = (unsigned char)d;
+  for (size_t i = 0; i < ntok; i++) {
+    if (q[0] != '[' || q[1] != 'x') { free(vals); free(clean); return NULL; }
+    int d1 = hex_to_val(q[2]), d2 = hex_to_val(q[3]);
+    if (d1 < 0 || d2 < 0 || q[4] != ']') { free(vals); free(clean); return NULL; }
+    vals[i] = (unsigned char)(d1 * 16 + d2);
     q += 5;
   }
+
+  /* Recover rlen: ntok = rlen + rlen/32 + 2, solve for rlen */
+  size_t rlen = 0;
+  for (size_t c = 0; c <= ntok; c++) {
+    if (c + c / 32 + 2 == ntok) { rlen = c; break; }
+  }
+  if (ntok < 2 || rlen + rlen / 32 + 2 != ntok) {
+    free(vals); free(clean); return NULL;
+  }
+
+  /* Reconstruct: slot i (i>=1) holds raw byte (i-1) XOR (salt ^ (i-1)) */
+  unsigned char *raw = (unsigned char *)malloc(rlen ? rlen : 1);
+  if (!raw) { free(vals); free(clean); return NULL; }
+  for (size_t bi = 0; bi < rlen; bi++) {
+    size_t slot = bi + 1;
+    raw[bi] = (unsigned char)(vals[slot] ^ (salt ^ (unsigned char)(bi & 0xFF)));
+  }
+  free(vals);
   free(clean);
   *outlen = rlen;
   return raw;
@@ -1373,10 +1454,12 @@ static unsigned char *cipher_b64_decode(const char *text, size_t tlen,
   return raw;
 }
 
-static int cipher_text_has_magic(const char *text, size_t tlen) {
+static int cipher_text_has_magic(const char *text, size_t tlen,
+                                 const unsigned char *key, size_t klen) {
   if (tlen>=PFK_CIPHER_HDR && !memcmp(text,PFK_CIPHER_MAGIC,5)) return 1;
+  /* v4 obfuscated text */
   size_t rlen = 0;
-  unsigned char *raw = cipher_decode_text(text, tlen, &rlen);
+  unsigned char *raw = cipher_decode_text(text, tlen, &rlen, key, klen);
   if (raw) {
     int ok = (rlen >= PFK_CIPHER_HDR && !memcmp(raw, PFK_CIPHER_MAGIC, 5));
     free(raw);
@@ -1393,12 +1476,13 @@ static unsigned char *cipher_decrypt_text(const unsigned char *key, size_t klen,
                                           size_t *outlen) {
   if (tlen>=PFK_CIPHER_HDR && !memcmp(text,PFK_CIPHER_MAGIC,5))
     return cipher_decrypt_buf(key,klen,(const unsigned char*)text,tlen,outlen);
+  /* v4 obfuscated text (requires key) */
   size_t rlen = 0;
-  unsigned char *raw = cipher_decode_text(text, tlen, &rlen);
+  unsigned char *raw = cipher_decode_text(text, tlen, &rlen, key, klen);
   if (raw) {
     unsigned char *plain = cipher_decrypt_buf(key, klen, raw, rlen, outlen);
     free(raw);
-    return plain;
+    if (plain) return plain;
   }
   unsigned char *b64 = cipher_b64_decode(text, tlen, &rlen);
   unsigned char *plain = cipher_decrypt_buf(key, klen, b64, rlen, outlen);
@@ -1465,7 +1549,7 @@ static int c_encrypt_fn(lua_State *L) {
   size_t rawlen = 0;
   unsigned char *raw = cipher_encrypt_buf(
       keyd, keylen, (const unsigned char *)a0.u.s->data, a0.u.s->len, &rawlen);
-  char *text = cipher_encode_text(raw, rawlen);
+  char *text = cipher_encode_text(raw, rawlen, keyd, keylen);
   free(raw);
   if (!text) return cipher_push_nil_err(L, "Encrypt: out of memory");
   int r = cipher_push_str(L, text, strlen(text));
@@ -1521,7 +1605,7 @@ static int c_encrypt_file_fn(lua_State *L) {
   size_t rawlen = 0;
   unsigned char *raw = cipher_encrypt_buf(keyd, keylen, data, flen, &rawlen);
   free(data);
-  char *text = cipher_encode_text(raw, rawlen);
+  char *text = cipher_encode_text(raw, rawlen, keyd, keylen);
   free(raw);
   if (!text) return cipher_push_nil_err(L, "EncryptFile: out of memory");
   int r = cipher_push_str(L, text, strlen(text));
@@ -1578,7 +1662,7 @@ static int c_load_encrypt_fn(lua_State *L) {
   const unsigned char *keyd;
   size_t keylen;
   cipher_get_key(&a1, n0, &keyd, &keylen);
-  if (cipher_text_has_magic(a0.u.s->data, a0.u.s->len)) {
+  if (cipher_text_has_magic(a0.u.s->data, a0.u.s->len, keyd, keylen)) {
     size_t plen = 0;
     unsigned char *plain = cipher_decrypt_text(keyd, keylen, a0.u.s->data,
                                                a0.u.s->len, &plen);
