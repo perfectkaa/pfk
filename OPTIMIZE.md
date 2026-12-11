@@ -1,7 +1,8 @@
 # PFK Speed Optimizations (BRRR notes)
 
-> Some items are done, some are ideas. Read
-> `docs/ARCHITECTURE.md` for the settled design; this file is the scratchpad.
+> **Status:** measured baseline below. Items 1–2 done (see table);
+> computed-goto / table fast-path remain open. This file is the
+> scratchpad — settled design lives in `docs/ARCHITECTURE.md`.
 
 ## Benchmark Baseline (O2 build on Termux phone)
 ```
@@ -58,5 +59,7 @@ times and take the median.
 | 2 | Constant folding of literal arithmetic at compile time | done (lcompile.c; tests/kfold.pfk) |
 | 3 | Computed-goto dispatch | open (try under GCC/Clang, fall back to ordered switch) |
 | 4 | Cache `L->thread.stack` alias in hot loops; keep small helpers static inline in lcore.h | open |
-| 5 | Fast-path table ops when pool inactive (`pfk_pool_active` checked once per call) | open | → time it twice, take median
-2. Apply computed goto dispatch → retest ✓→ speed up ~15% if GCC/Clang support it else fall back to switch but reorder opcodes by frequency from compiler analysis or runtime profiling later
+| 5 | Fast-path table ops when pool inactive (`pfk_pool_active` checked once per call) | open |
+
+Method: `make test` first, then time `./pfk tests/bench.pfk` a few
+times and take the median (single runs are too noisy to trust).

@@ -147,8 +147,10 @@ t[1]                  -- index                          ✅
 t.name                -- named field (dot or [] with string) ✅
 math.abs(-5)          -- table-field call / chaining      ✅
 local r = math.pi     -- read stdlib field into a local   ✅
-t["name"] = "x"      -- assignment                       ✅
+t["name"] = "x"      -- dotted-field assignment            ✅
 #t                    -- length (array part)              ✅
+-- ⚠️ known limit: t[i] = v into an EMPTY table silently does
+-- nothing; build arrays with table.insert(t, v) instead.
 ```
 
 ### Modules

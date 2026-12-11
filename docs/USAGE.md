@@ -148,6 +148,10 @@ PFK is a deliberately small, experimental compiler. The following are
 - Metatables (`setmetatable` `__index` and similar) are not enforced
   by the VM yet. Strings have a built-in method lookup through
   `string`.
+- `t[i] = v` **numeric-index assignment into an empty (`{}`) table is
+  a silent no-op** (`#t` stays 0, `t[i]` stays `nil`). Use
+  `table.insert(t, v)` to build arrays, or assign into a non-empty
+  literal table. Dotted-field assignment (`t.x = 5`) works fine.
 - Bytecode files are host-specific (int/double size and endianness are checked; mismatches are rejected).
 - Pattern matching in `string.find` is plain substring only (no Lua
   patterns).

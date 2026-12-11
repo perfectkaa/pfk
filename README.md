@@ -105,7 +105,9 @@ the extras are opt-in.
 - Control flow: `if` / `while` / numeric `for` / generic `for` / `repeat`
 - Real functions: own prototype, parameters, recursion, multi-return, true
   closures/upvalues, methods (`obj:m()`, string methods)
-- Tables: array + hash parts, `pairs` / `ipairs`, `next`
+- Tables: array + hash parts, `pairs` / `ipairs`, `next` (build arrays
+  with `table.insert`; `t[i] = v` into an empty table is a known
+  limitation — see [`docs/USAGE.md`](docs/USAGE.md))
 - Errors: catchable `pcall` / `xpcall` / `error` / `assert`; uncaught errors
   exit with status 1
 - Modules: `require` with caching + loop detection, `dofile`, `load`
