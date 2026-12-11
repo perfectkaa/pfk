@@ -190,7 +190,26 @@ int m_clamp(lua_State *L){
  if(v<lo)v=lo; if(v>hi)v=hi;
  top(L)=0; setnvalue(stack(L),v); top(L)=1; return 1;
 }
-static int m_sin_r(lua_State *L){double v=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;top(L)=0;setnvalue(stack(L),sin(v));top(L)=1;return 1;}
+int m_gcd(lua_State *L){
+ double a=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;
+ double b=(top(L)>=2&&stack(L)[1].tag==LUA_TNUMBER)?stack(L)[1].u.n:0;
+ long long aa=a<0?-(long long)a:(long long)a, bb=b<0?-(long long)b:(long long)b;
+ while(bb){ long long t=aa%bb; aa=bb; bb=t; }
+ top(L)=0; setnvalue(stack(L),(lua_Number)aa); top(L)=1; return 1;
+}
+int m_lcm(lua_State *L){
+ double a=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;
+ double b=(top(L)>=2&&stack(L)[1].tag==LUA_TNUMBER)?stack(L)[1].u.n:0;
+ long long aa=a<0?-(long long)a:(long long)a, bb=b<0?-(long long)b:(long long)b;
+ long long g=aa; if(bb){ while(bb){ long long t=aa%bb; aa=bb; bb=t; } g=aa; }
+ double r=0; if(g) r=((double)(((a<0?-(long long)a:(long long)a)/g)))*((b<0?-(long long)b:(long long)b));
+ top(L)=0; setnvalue(stack(L),r); top(L)=1; return 1;
+}
+int m_isinteger(lua_State *L){
+ double v=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;
+ int ok=(v>=-2147483648.0&&v<=2147483647.0&&v==(double)(long long)v);
+ top(L)=0; setbvalue(stack(L),ok); top(L)=1; return 1;
+}
 void luaopen_math(lua_State *L) {
   T_Table *lib = get_subtable(L, "math");
   set_cfunc_in_table(L, lib, "abs", m_abs);
@@ -217,6 +236,9 @@ void luaopen_math(lua_State *L) {
   set_cfunc_in_table(L, lib, "deg", m_deg);
   set_cfunc_in_table(L, lib, "rad", m_rad);
   set_cfunc_in_table(L, lib, "clamp", m_clamp);
+  set_cfunc_in_table(L, lib, "gcd", m_gcd);
+  set_cfunc_in_table(L, lib, "lcm", m_lcm);
+  set_cfunc_in_table(L, lib, "isinteger", m_isinteger);
   set_num_in_table(L, lib, "pi", M_PI);
   set_num_in_table(L, lib, "huge", INFINITY);
   set_num_in_table(L, lib, "inf", INFINITY);

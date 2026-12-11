@@ -720,8 +720,54 @@ extern int m_deg(lua_State *L);
 extern int m_rad(lua_State *L);
 extern int m_clamp(lua_State *L);
 extern int m_max(lua_State *L);
+extern int m_gcd(lua_State *L);
+extern int m_lcm(lua_State *L);
 extern int m_min(lua_State *L);
 extern int m_random(lua_State *L);
+/* Type-check builtins */
+static int l_isnumber(lua_State *L){
+ TValue *p=arg(L,0); int ok=p&&p->tag==LUA_TNUMBER;
+ top(L)=0; setbvalue(res(L,0),ok); top(L)=1; return 1;
+}
+static int l_isstring(lua_State *L){
+ TValue *p=arg(L,0); int ok=p&&p->tag==LUA_TSTRING;
+ top(L)=0; setbvalue(res(L,0),ok); top(L)=1; return 1;
+}
+static int l_isboolean(lua_State *L){
+ TValue *p=arg(L,0); int ok=p&&p->tag==LUA_TBOOLEAN;
+ top(L)=0; setbvalue(res(L,0),ok); top(L)=1; return 1;
+}
+static int l_isnil(lua_State *L){
+ TValue *p=arg(L,0); int ok=!p||p->tag==LUA_TNIL;
+ top(L)=0; setbvalue(res(L,0),ok); top(L)=1; return 1;
+}
+static int l_isfunction(lua_State *L){
+ TValue *p=arg(L,0); int ok=p&&p->tag==LUA_TFUNCTION;
+ top(L)=0; setbvalue(res(L,0),ok); top(L)=1; return 1;
+}
+static int l_istable(lua_State *L){
+ TValue *p=arg(L,0); int ok=p&&p->tag==LUA_TTABLE;
+ top(L)=0; setbvalue(res(L,0),ok); top(L)=1; return 1;
+}
+/* shallowcopy(t) -> new table with same entries (top-level copy only) */
+static int l_shallowcopy(lua_State *L){
+ TValue *p=arg(L,0);
+ if(!p||p->tag!=LUA_TTABLE){top(L)=0;setnilvalue(res(L,0));top(L)=1;return 1;}
+ T_Table *src=p->u.tab;
+ T_Table *dst=(T_Table*)malloc(sizeof(T_Table));
+ memset(dst,0,sizeof(*dst));
+ dst->array=(TValue*)calloc(src->nasize?src->nasize:1,sizeof(TValue));
+ dst->nasize=src->nasize;
+ for(int i=0;i<src->nasize;i++) dst->array[i]=src->array[i];
+ dst->hash=(T_Node*)calloc(src->nhsize?src->nhsize:8,sizeof(T_Node));
+ dst->nhsize=src->nhsize?src->nhsize:8;
+ for(int i=0;i<dst->nhsize;i++){
+  if(i<src->nhsize){dst->hash[i].key=src->hash[i].key; dst->hash[i].val=src->hash[i].val;}
+  else{setnilvalue(&dst->hash[i].key); setnilvalue(&dst->hash[i].val);}
+ }
+ dst->metatable=NULL;
+ top(L)=0; settabvalue(res(L,0),dst); top(L)=1; return 1;
+}
 void luaopen_base(lua_State *L) {
   set_cfunc_global(L, "print", l_print);
   set_cfunc_global(L, "type", l_type);
@@ -745,6 +791,13 @@ void luaopen_base(lua_State *L) {
   set_cfunc_global(L, "loadstring", l_loadstring);
   set_cfunc_global(L, "load", l_load);
   set_cfunc_global(L, "dofile", l_dofile);
+  set_cfunc_global(L, "isnumber", l_isnumber);
+  set_cfunc_global(L, "isstring", l_isstring);
+  set_cfunc_global(L, "isboolean", l_isboolean);
+  set_cfunc_global(L, "isnil", l_isnil);
+  set_cfunc_global(L, "isfunction", l_isfunction);
+  set_cfunc_global(L, "istable", l_istable);
+  set_cfunc_global(L, "shallowcopy", l_shallowcopy);
   set_cfunc_global(L, "require", l_require);
   {
     /* package = { loaded = {}, path = PFK_PATH or default } */
@@ -779,6 +832,8 @@ void luaopen_base(lua_State *L) {
   set_cfunc_global(L, "deg", m_deg);
   set_cfunc_global(L, "rad", m_rad);
   set_cfunc_global(L, "clamp", m_clamp);
+  set_cfunc_global(L, "gcd", m_gcd);
+  set_cfunc_global(L, "lcm", m_lcm);
 
   /* _VERSION and _G */
   set_str_global(L, "_VERSION", PFK_VERSION);

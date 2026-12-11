@@ -232,6 +232,105 @@ static int t_clear(lua_State *L){
  }
  top(L)=0; return 0;
 }
+/* keys(t) -> {all keys, in iteration order} */
+static int t_keys(lua_State *L){
+ TValue tv=stack(L)[0]; int n0=top(L);
+ int n=0; int cap=8;
+ TValue *ks=(TValue*)malloc(sizeof(TValue)*cap); if(!ks){top(L)=0;setnilvalue(stack(L));top(L)=1;return 1;}
+ if(tv.tag==LUA_TTABLE){
+  T_Table *tb=tv.u.tab;
+  for(int i=0;i<tb->nasize;i++) if(!isnil(&tb->array[i])){
+    TValue k; setnvalue(&k,(lua_Number)(i+1));
+    if(n>=cap){cap*=2;ks=(TValue*)realloc(ks,sizeof(TValue)*cap);}
+    ks[n++]=k;
+  }
+  for(int i=0;i<tb->nhsize;i++) if(tb->hash[i].key.tag!=LUA_TNIL && tb->hash[i].val.tag!=LUA_TNIL){
+    if(n>=cap){cap*=2;ks=(TValue*)realloc(ks,sizeof(TValue)*cap);}
+    ks[n++]=tb->hash[i].key;
+  }
+ }
+ T_Table *out=(T_Table*)malloc(sizeof(T_Table)); memset(out,0,sizeof(*out));
+ out->array=(TValue*)calloc(n?n:1,sizeof(TValue)); setnilvalue(&out->array[0]);
+ out->nasize=n;
+ for(int i=0;i<n;i++) out->array[i]=ks[i];
+ out->hash=(T_Node*)calloc(8,sizeof(T_Node)); out->nhsize=8; out->metatable=NULL;
+ free(ks);
+ top(L)=0; settabvalue(stack(L),out); top(L)=1; return 1;
+}
+/* values(t) -> {all values, in iteration order} */
+static int t_values(lua_State *L){
+ TValue tv=stack(L)[0]; int n0=top(L);
+ int n=0; int cap=8;
+ TValue *vs=(TValue*)malloc(sizeof(TValue)*cap); if(!vs){top(L)=0;setnilvalue(stack(L));top(L)=1;return 1;}
+ if(tv.tag==LUA_TTABLE){
+  T_Table *tb=tv.u.tab;
+  for(int i=0;i<tb->nasize;i++) if(!isnil(&tb->array[i])){
+    if(n>=cap){cap*=2;vs=(TValue*)realloc(vs,sizeof(TValue)*cap);}
+    vs[n++]=tb->array[i];
+  }
+  for(int i=0;i<tb->nhsize;i++) if(tb->hash[i].key.tag!=LUA_TNIL && tb->hash[i].val.tag!=LUA_TNIL){
+    if(n>=cap){cap*=2;vs=(TValue*)realloc(vs,sizeof(TValue)*cap);}
+    vs[n++]=tb->hash[i].val;
+  }
+ }
+ T_Table *out=(T_Table*)malloc(sizeof(T_Table)); memset(out,0,sizeof(*out));
+ out->array=(TValue*)calloc(n?n:1,sizeof(TValue)); setnilvalue(&out->array[0]);
+ out->nasize=n;
+ for(int i=0;i<n;i++) out->array[i]=vs[i];
+ out->hash=(T_Node*)calloc(8,sizeof(T_Node)); out->nhsize=8; out->metatable=NULL;
+ free(vs);
+ top(L)=0; settabvalue(stack(L),out); top(L)=1; return 1;
+}
+/* filter(t) -> {v for v in values(t) that are truthy}.
+ * (Predicate-arg filter/map need a C->PFK call bridge which the VM does not
+ * expose; these operate on truthiness only.) */
+static int t_filter(lua_State *L){
+ TValue tv=stack(L)[0];
+ T_Table *out=(T_Table*)malloc(sizeof(T_Table)); memset(out,0,sizeof(*out));
+ out->array=(TValue*)calloc(1,sizeof(TValue)); setnilvalue(&out->array[0]);
+ out->nasize=0;
+ out->hash=(T_Node*)calloc(8,sizeof(T_Node)); out->nhsize=8; out->metatable=NULL;
+ int n=0;
+ if(tv.tag==LUA_TTABLE){
+  T_Table *tb=tv.u.tab;
+  for(int i=0;i<tb->nasize;i++){
+   if(isnil(&tb->array[i])||isfalse(&tb->array[i])) continue;
+   int ns=1; while(ns<n+1)ns*=2;
+   if(ns>out->nasize){
+    out->array=(TValue*)realloc(out->array,sizeof(TValue)*ns);
+    for(int k=out->nasize;k<ns;k++)setnilvalue(&out->array[k]);
+    out->nasize=ns;
+   }
+   out->array[n++]=tb->array[i];
+  }
+ }
+ top(L)=0; settabvalue(stack(L),out); top(L)=1; return 1;
+}
+/* map(t, keys) -> {t[keys[i]] for i} — look up an array of keys. */
+static int t_map(lua_State *L){
+ TValue tv=stack(L)[0], kv=stack(L)[1];
+ T_Table *out=(T_Table*)malloc(sizeof(T_Table)); memset(out,0,sizeof(*out));
+ out->array=(TValue*)calloc(1,sizeof(TValue)); setnilvalue(&out->array[0]);
+ out->nasize=0;
+ out->hash=(T_Node*)calloc(8,sizeof(T_Node)); out->nhsize=8; out->metatable=NULL;
+ int n=0;
+ if(tv.tag==LUA_TTABLE && kv.tag==LUA_TTABLE){
+  T_Table *tb=tv.u.tab, *kt=kv.u.tab;
+  for(int i=0;i<kt->nasize;i++){
+   if(isnil(&kt->array[i])) continue;
+   TValue outv;
+   table_get(L,tb,&kt->array[i],&outv);
+   int ns=1; while(ns<n+1)ns*=2;
+   if(ns>out->nasize){
+    out->array=(TValue*)realloc(out->array,sizeof(TValue)*ns);
+    for(int k=out->nasize;k<ns;k++)setnilvalue(&out->array[k]);
+    out->nasize=ns;
+   }
+   out->array[n++]=outv;
+  }
+ }
+ top(L)=0; settabvalue(stack(L),out); top(L)=1; return 1;
+}
 void luaopen_table(lua_State *L) {
   T_Table *lib = get_subtable(L, "table");
   set_cfunc_in_table(L, lib, "insert", t_insert);
@@ -241,4 +340,8 @@ void luaopen_table(lua_State *L) {
   set_cfunc_in_table(L, lib, "pack", t_pack);
   set_cfunc_in_table(L, lib, "has", t_has);
   set_cfunc_in_table(L, lib, "clear", t_clear);
+  set_cfunc_in_table(L, lib, "keys", t_keys);
+  set_cfunc_in_table(L, lib, "values", t_values);
+  set_cfunc_in_table(L, lib, "filter", t_filter);
+  set_cfunc_in_table(L, lib, "map", t_map);
 }

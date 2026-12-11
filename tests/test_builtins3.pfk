@@ -1,0 +1,65 @@
+-- test_builtins3.pfk — verifies the newest batch of built-ins
+local function assert_eq(got, want, msg)
+  if got ~= want then
+    print("FAIL: " .. (msg or "") .. " got=" .. tostring(got) .. " want=" .. tostring(want))
+    return false
+  end
+  return true
+end
+local ok = true
+
+-- math.gcd / math.lcm
+ok = assert_eq(math.gcd(12, 18), 6, "gcd") and ok
+ok = assert_eq(math.gcd(0, 5), 5, "gcd 0") and ok
+ok = assert_eq(math.lcm(4, 6), 12, "lcm") and ok
+ok = assert_eq(math.lcm(0, 5), 0, "lcm 0") and ok
+-- top-level aliases
+ok = assert_eq(gcd(21, 6), 3, "gcd alias") and ok
+ok = assert_eq(lcm(3, 7), 21, "lcm alias") and ok
+
+-- os.now / os.hostname / os.getcwd
+local t = os.now()
+ok = assert_eq(type(t), "number", "now is number") and ok
+local host = os.hostname()
+ok = assert_eq(type(host), "string", "hostname is string") and ok
+local cwd = os.getcwd()
+ok = assert_eq(type(cwd), "string", "getcwd is string") and ok
+
+-- table.keys / table.values
+local t1 = {10, 20, 30}
+local ks = table.keys(t1)
+ok = assert_eq(#ks, 3, "keys len") and ok
+local vs = table.values(t1)
+ok = assert_eq(vs[2], 20, "values") and ok
+ok = assert_eq(ks[2], 2, "keys index") and ok
+
+-- table.filter (truthy only)
+local tf = table.filter({1, false, 0 or 1, "x", nil, true})
+ok = #tf >= 1 and not (tf[1] == false) and ok
+
+-- table.map(t, keys)
+local tm = table.map(t1, {1, 3})
+ok = assert_eq(tm[1], 10, "map k1") and ok
+ok = assert_eq(tm[2], 30, "map k3") and ok
+
+-- base type-checks
+ok = assert_eq(isnumber(1.5), true, "isnumber") and ok
+ok = assert_eq(isnumber("1"), false, "isnumber str") and ok
+ok = assert_eq(isstring("a"), true, "isstring") and ok
+ok = assert_eq(isboolean(true), true, "isboolean") and ok
+ok = assert_eq(isnil(nil), true, "isnil") and ok
+ok = assert_eq(isfunction(print), true, "isfunction") and ok
+ok = assert_eq(istable({}), true, "istable") and ok
+
+-- shallowcopy
+local a = {x = 1}
+local b = shallowcopy(a)
+ok = assert_eq(b.x, 1, "shallowcopy val") and ok
+b.x = 99
+ok = assert_eq(a.x, 1, "shallowcopy independence") and ok
+
+if ok then
+  print("ALL OK")
+else
+  print("FAILURES ABOVE")
+end

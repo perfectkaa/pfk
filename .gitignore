@@ -21,6 +21,7 @@ PROGRESS.md
 
 # Scratch dir (helper scripts during dev)
 tmp/
+.scratch/
 
 # Ad-hoc debug/probe test scratch files (not part of the `make test` suite)
 tests/_*.pfk

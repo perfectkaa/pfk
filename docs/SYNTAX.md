@@ -308,6 +308,10 @@ output; it is whitespace-tolerant (newlines between tokens OK).
 | `table.pack(...)` | new | returns `{ n = count, ... }` |
 | `table.has(t, k)` | new | key existence check (true/false) |
 | `table.clear(t)` | new | empties the table |
+| `table.keys(t)` | new | array of all keys |
+| `table.values(t)` | new | array of all values |
+| `table.filter(t)` | new | array of truthy values only |
+| `table.map(t, keys)` | new | `{t[k] for k in keys}` |
 
 ### `math`
 
@@ -323,14 +327,23 @@ output; it is whitespace-tolerant (newlines between tokens OK).
 | `math.rad(deg)` | new | degrees → radians |
 | `math.clamp(x, lo, hi)` | new | pins x into [lo, hi]; `clamp(15, 0, 10)` → `10` |
 | `math.tau` | new | 2π |
+| `math.gcd(a, b)` | new | greatest common divisor |
+| `math.lcm(a, b)` | new | least common multiple |
+| `math.isinteger(x)` | new | true if x is a whole number |
 
-Top-level aliases: `abs`, `deg`, `rad`, `clamp`.
+Top-level aliases: `abs`, `deg`, `rad`, `clamp`, `gcd`, `lcm`.
 
 ### `os`
 
 `os.time()`, `os.clock()`, `os.date([fmt, t])`, `os.execute(cmd)` (non-blocking
 reap, 5 s default timeout), `os.remove`, `os.rename`, `os.tmpname()`,
-`os.getenv(var)`, `os.setlocale(loc)`.
+`os.getenv(var)`, `os.setlocale(loc)`, `os.now()` (epoch seconds as float),
+`os.sleep(secs)`, `os.hostname()`, `os.getcwd()`.
+
+### base type checks (new)
+
+`isnumber(v)`, `isstring(v)`, `isboolean(v)`, `isnil(v)`, `isfunction(v)`,
+`istable(v)`, `shallowcopy(t)` (one-level table copy).
 
 ### `io`
 

@@ -305,6 +305,60 @@ static int o_setlocale(lua_State *L) {
   return 1;
 }
 
+/* now() — epoch seconds as a float (high resolution). */
+static int o_now(lua_State *L) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  top(L) = 0;
+  setnvalue(stack(L), (lua_Number)ts.tv_sec + (lua_Number)ts.tv_nsec / 1e9);
+  top(L) = 1;
+  return 1;
+}
+
+/* sleep(seconds) — blocks the main thread for `seconds` (float ok). */
+static int o_sleep(lua_State *L) {
+  double secs = (top(L) >= 1 && stack(L)->tag == LUA_TNUMBER) ? stack(L)->u.n : 0;
+  if (secs < 0) secs = 0;
+  if (secs > 0) {
+    struct timespec req;
+    req.tv_sec = (time_t)secs;
+    req.tv_nsec = (long)((secs - (double)req.tv_sec) * 1e9);
+    nanosleep(&req, NULL);
+  }
+  top(L) = 0;
+  return 0;
+}
+
+/* hostname() — local hostname string, or "" on failure. */
+static int o_hostname(lua_State *L) {
+  char buf[256];
+  int r = gethostname(buf, sizeof(buf) - 1);
+  if (r != 0) buf[0] = 0;
+  else buf[sizeof(buf) - 1] = 0;
+  top(L) = 0;
+  setstrvalue(stack(L), intern_string(L, buf, (unsigned int)strlen(buf)));
+  top(L) = 1;
+  return 1;
+}
+
+/* getcwd() — current working directory, or nil on failure. */
+static int o_getcwd(lua_State *L) {
+  char *cwd = getcwd(NULL, 0);
+  if (!cwd) {
+    top(L) = 0;
+    setnilvalue(stack(L));
+    top(L) = 1;
+    return 1;
+  }
+  unsigned int len = (unsigned int)strlen(cwd);
+  T_String *s = intern_string(L, cwd, len);
+  free(cwd);
+  top(L) = 0;
+  setstrvalue(stack(L), s);
+  top(L) = 1;
+  return 1;
+}
+
 /* exit([code]) */
 static int o_exit(lua_State *L) {
   StkId c = stack(L);
@@ -325,4 +379,8 @@ void luaopen_os(lua_State *L) {
   set_cfunc_in_table(L, lib, "getenv", o_getenv);
   set_cfunc_in_table(L, lib, "setlocale", o_setlocale);
   set_cfunc_in_table(L, lib, "exit", o_exit);
+  set_cfunc_in_table(L, lib, "now", o_now);
+  set_cfunc_in_table(L, lib, "sleep", o_sleep);
+  set_cfunc_in_table(L, lib, "hostname", o_hostname);
+  set_cfunc_in_table(L, lib, "getcwd", o_getcwd);
 }
