@@ -45,6 +45,7 @@ static T_Table *get_subtable(lua_State *L, const char *name) {
 /* open(filename [, mode]) */
 static int i_open(lua_State *L) {
   StkId f = stack(L);
+  int narg_open = top(L);
   top(L) = 0;
   if (f->tag != LUA_TSTRING) {
     setnilvalue(stack(L));
@@ -54,7 +55,7 @@ static int i_open(lua_State *L) {
   }
   /* BUGFIX: mode argument was ignored (always "r"); validate it. */
   const char *mode = "r";
-  if (top(L) >= 2 && (f+1)->tag == LUA_TSTRING) mode = (f+1)->u.s->data;
+  if (narg_open >= 2 && (f+1)->tag == LUA_TSTRING) mode = (f+1)->u.s->data;
   {
     const char *m = mode;
     int okm = (*m == 'r' || *m == 'w' || *m == 'a');

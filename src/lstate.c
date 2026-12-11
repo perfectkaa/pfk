@@ -14,6 +14,7 @@ extern void luaopen_io(lua_State *L);
 extern void luaopen_coroutine(lua_State *L);
 extern void luaopen_utf8(lua_State *L);
 extern void luaopen_debug(lua_State *L);
+extern void luaopen_crypto(lua_State *L);
 
 static void *lua_alloc(void *ud, void *block, size_t osize, size_t nsize) {
   (void)ud; (void)osize;
@@ -322,6 +323,7 @@ lua_State *luaL_newstate(void) {
   luaopen_coroutine(L);
   luaopen_utf8(L);
   luaopen_debug(L);
+  luaopen_crypto(L);
 
   L->thread.status = 0;
   return L;

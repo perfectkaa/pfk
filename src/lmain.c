@@ -35,6 +35,7 @@ extern void luaopen_debug(lua_State *L);
 extern void luaopen_coro2(lua_State *L);
 extern void luaopen_web(lua_State *L);
 extern void luaopen_ai(lua_State *L);
+extern void luaopen_crypto(lua_State *L);
 
 /* Register every standard-library module on the state.  Called from
  * main() before any execution path (REPL / file / -e / stdin). */
@@ -52,6 +53,7 @@ static void load_stdlibs(lua_State *L) {
   luaopen_coro2(L);
   luaopen_web(L);
   luaopen_ai(L);
+  luaopen_crypto(L);
 }
 
 /* Compile + pcall a chunk.  After pcall the VM has published any

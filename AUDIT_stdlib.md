@@ -57,7 +57,7 @@ Severity: **C** = memory corruption or crash, **B** = wrong result or out-of-bou
 |---|-----|-----|-----|-------|-----|
 | 27 | i_close/i_read | C | A raw `FILE*` lightuserdata is not invalidated after `fclose`, so double close or read-after-close is a use-after-free. `io.close(io.output())` closes stdout. | `f=io.open("x") io.close(f) io.close(f)` | Wrap it in a box `{FILE*fp}` and set `fp=NULL` on close. Refuse to close std streams. |
 | 28 | i_write ~L95 | F | `top(L)=0` before the loop, so it never writes anything. Its index also starts at the file argument. | `io.write(io.output(),"hi")` prints nothing | Save `n=top(L)` first and loop over `i=1..n-1`. |
-| 29 | i_open | F | Mode is ignored and the file is always opened `"r"`. | `io.open("o","w")` | Pass the validated mode. |
+| 29 | i_open | F | Mode is ignored and the file is always opened `"r"`. | `io.open("o","w")` | Pass the validated mode. ✅ fixed — arg count captured before `top(L)=0`; `io.open(p,"w")` now writes. |
 
 ## lutf8lib.c
 | # | Loc | Sev | Bug | Repro | Fix |

@@ -1,0 +1,47 @@
+-- crypto / Encrypt / EncryptFile / LoadEncrypt tests (custom-hash stream cipher)
+local ok = true
+local function check(name, got, want)
+  if got ~= want then
+    print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want))
+    ok = false
+  else
+    print("PASS " .. name)
+  end
+end
+
+-- basic round-trip
+local c = Encrypt("hello world")
+check("roundtrip", Decrypt(c), "hello world")
+check("LoadEncrypt(str)", LoadEncrypt(c), "hello world")
+check("deterministic", Encrypt("hello world"), c)
+
+-- with explicit key
+local ck = crypto.encrypt("secret", "k1")
+check("key roundtrip", crypto.decrypt(ck, "k1"), "secret")
+check("wrong key -> nil", crypto.decrypt(ck, "k2"), nil)
+
+-- empty string
+check("empty", Decrypt(Encrypt("")), "")
+
+-- long payload (multiple 32-byte keystream blocks)
+local long = string.rep("XyZ0", 500)
+check("long", Decrypt(Encrypt(long, "k"), "k"), long)
+
+-- binary payload with embedded NUL (cipher is length-based, not strlen)
+local bin = string.char(0, 1, 2, 255)
+local binback = Decrypt(Encrypt(bin))
+check("binary not nil", binback ~= nil, true)
+check("binary len", binback ~= nil and #binback, 4)
+check("binary byte1", binback ~= nil and string.byte(binback, 1), 0)
+check("binary byte4", binback ~= nil and string.byte(binback, 4), 255)
+
+-- crypto table aliases behave the same
+check("alias", crypto.encrypt == nil or "ok", "ok")
+
+-- tampering: flip one char of the base64 payload -> must fail cleanly
+local raw = c:sub(1, #c - 1) .. (c:sub(#c) == "A" and "B" or "A")
+local bad, err = LoadEncrypt(raw)
+check("tamper -> nil", bad, nil)
+check("tamper err msg", err ~= nil, true)
+
+print(ok and "crypto: ALL OK" or "crypto: FAILURES")

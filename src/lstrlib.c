@@ -1178,6 +1178,375 @@ static int s_decrypt(lua_State *L) {
   return 1;
 }
 
+/* ---- custom-hash stream cipher: Encrypt / Decrypt / EncryptFile /
+ *      DecryptFile / LoadEncrypt (global + crypto.* table) ----
+ * Payload (raw bytes, base64-encoded on the wire):
+ *   "PFK1" | nonce[8] | tag[8] | ciphertext
+ *   nonce          = SHA256(key || 0x00 || plaintext)[0..8]  (deterministic)
+ *   stream block i = SHA256(key || nonce || LE32(i))         (custom hash keystream)
+ *   tag            = SHA256(key || 0x01 || nonce || ciphertext)[0..8]
+ * Wrong key or tampered ciphertext -> nil, "wrong key or corrupted data"
+ * (never garbage plaintext). NOTE: deterministic (same key+plaintext ->
+ * same ciphertext); this is an obfuscation helper, not AEAD. */
+#define PFK_CIPHER_MAGIC "PFK1"
+#define PFK_CIPHER_HDR 20
+
+static int pfk_is_ws(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static void cipher_nonce(const unsigned char *key, size_t klen,
+                         const unsigned char *plain, size_t plen,
+                         unsigned char nonce[8]) {
+  SHA256_CTX c;
+  unsigned char sep = 0, d[32];
+  sha256_init(&c);
+  if (klen) sha256_update(&c, key, klen);
+  sha256_update(&c, &sep, 1);
+  if (plen) sha256_update(&c, plain, plen);
+  sha256_final(&c, d);
+  memcpy(nonce, d, 8);
+}
+
+static void cipher_tag(const unsigned char *key, size_t klen,
+                       const unsigned char nonce[8],
+                       const unsigned char *cipher, size_t clen,
+                       unsigned char tag[8]) {
+  SHA256_CTX c;
+  unsigned char sep = 1, d[32];
+  sha256_init(&c);
+  if (klen) sha256_update(&c, key, klen);
+  sha256_update(&c, &sep, 1);
+  sha256_update(&c, nonce, 8);
+  if (clen) sha256_update(&c, cipher, clen);
+  sha256_final(&c, d);
+  memcpy(tag, d, 8);
+}
+
+/* XOR data with the SHA-256 counter keystream. Returns malloc'd buffer. */
+static unsigned char *cipher_apply(const unsigned char *key, size_t klen,
+                                   const unsigned char nonce[8],
+                                   const unsigned char *data, size_t len) {
+  unsigned char *out = (unsigned char *)malloc(len ? len : 1);
+  size_t i = 0;
+  uint32_t ctr = 0;
+  while (i < len) {
+    SHA256_CTX c;
+    unsigned char ctrb[4], block[32];
+    sha256_init(&c);
+    if (klen) sha256_update(&c, key, klen);
+    sha256_update(&c, nonce, 8);
+    ctrb[0] = (unsigned char)(ctr & 0xFF);
+    ctrb[1] = (unsigned char)((ctr >> 8) & 0xFF);
+    ctrb[2] = (unsigned char)((ctr >> 16) & 0xFF);
+    ctrb[3] = (unsigned char)((ctr >> 24) & 0xFF);
+    sha256_update(&c, ctrb, 4);
+    sha256_final(&c, block);
+    for (int j = 0; j < 32 && i < len; j++, i++)
+      out[i] = (unsigned char)(data[i] ^ block[j]);
+    ctr++;
+  }
+  return out;
+}
+
+static unsigned char *cipher_encrypt_buf(const unsigned char *key, size_t klen,
+                                         const unsigned char *plain, size_t plen,
+                                         size_t *outlen) {
+  unsigned char nonce[8], tag[8];
+  cipher_nonce(key, klen, plain, plen, nonce);
+  unsigned char *cipher = cipher_apply(key, klen, nonce, plain, plen);
+  cipher_tag(key, klen, nonce, cipher, plen, tag);
+  size_t rawlen = PFK_CIPHER_HDR + plen;
+  unsigned char *raw = (unsigned char *)malloc(rawlen ? rawlen : 1);
+  memcpy(raw, PFK_CIPHER_MAGIC, 4);
+  memcpy(raw + 4, nonce, 8);
+  memcpy(raw + 12, tag, 8);
+  if (plen) memcpy(raw + PFK_CIPHER_HDR, cipher, plen);
+  free(cipher);
+  *outlen = rawlen;
+  return raw;
+}
+
+/* Returns NULL on bad magic / wrong key / tampering. */
+static unsigned char *cipher_decrypt_buf(const unsigned char *key, size_t klen,
+                                         const unsigned char *raw, size_t rlen,
+                                         size_t *outlen) {
+  if (rlen < PFK_CIPHER_HDR || memcmp(raw, PFK_CIPHER_MAGIC, 4) != 0)
+    return NULL;
+  const unsigned char *nonce = raw + 4;
+  const unsigned char *tag = raw + 12;
+  const unsigned char *cipher = raw + PFK_CIPHER_HDR;
+  size_t clen = rlen - PFK_CIPHER_HDR;
+  unsigned char want[8];
+  cipher_tag(key, klen, nonce, cipher, clen, want);
+  unsigned char diff = 0;
+  for (int i = 0; i < 8; i++) diff |= (unsigned char)(want[i] ^ tag[i]);
+  if (diff != 0) return NULL;
+  *outlen = clen;
+  return cipher_apply(key, klen, nonce, cipher, clen);
+}
+
+/* Decode base64 text that may contain whitespace. Malloc'd, or NULL. */
+static unsigned char *cipher_b64_decode(const char *text, size_t tlen,
+                                        size_t *outlen) {
+  char *stripped = (char *)malloc(tlen + 1);
+  size_t slen = 0;
+  for (size_t i = 0; i < tlen; i++)
+    if (!pfk_is_ws(text[i])) stripped[slen++] = text[i];
+  stripped[slen] = 0;
+  unsigned char *raw = (unsigned char *)malloc(slen * 3 / 4 + 4);
+  size_t rlen = b64_decode(stripped, slen, raw);
+  free(stripped);
+  *outlen = rlen;
+  return raw;
+}
+
+static int cipher_text_has_magic(const char *text, size_t tlen) {
+  size_t rlen = 0;
+  unsigned char *raw = cipher_b64_decode(text, tlen, &rlen);
+  int ok = (rlen >= PFK_CIPHER_HDR && memcmp(raw, PFK_CIPHER_MAGIC, 4) == 0);
+  free(raw);
+  return ok;
+}
+
+static unsigned char *cipher_decrypt_text(const unsigned char *key, size_t klen,
+                                          const char *text, size_t tlen,
+                                          size_t *outlen) {
+  size_t rlen = 0;
+  unsigned char *raw = cipher_b64_decode(text, tlen, &rlen);
+  unsigned char *plain = cipher_decrypt_buf(key, klen, raw, rlen, outlen);
+  free(raw);
+  return plain;
+}
+
+static unsigned char *cipher_read_file(const char *path, size_t *outlen) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+  long sz = ftell(f);
+  if (sz < 0 || sz > (64L << 20)) { fclose(f); return NULL; }
+  fseek(f, 0, SEEK_SET);
+  unsigned char *buf = (unsigned char *)malloc(sz ? (size_t)sz : 1);
+  if (!buf) { fclose(f); return NULL; }
+  size_t got = fread(buf, 1, (size_t)sz, f);
+  fclose(f);
+  *outlen = got;
+  return buf;
+}
+
+/* result helpers: top(L) must already be 0 */
+static int cipher_push_str(lua_State *L, const char *data, size_t len) {
+  setstrvalue(stack(L), intern_string(L, data, (unsigned int)len));
+  top(L) = 1;
+  return 1;
+}
+
+static int cipher_push_nil_err(lua_State *L, const char *msg) {
+  TValue nilv;
+  nilv.tag = LUA_TNIL;
+  nilv.u.n = 0;
+  stack(L)[0] = nilv;
+  setstrvalue(stack(L) + 1, intern_string(L, msg, (unsigned int)strlen(msg)));
+  top(L) = 2;
+  return 2;
+}
+
+static void cipher_get_key(TValue *arg1, int n0,
+                           const unsigned char **keyd, size_t *keylen) {
+  *keyd = (const unsigned char *)"pfk";
+  *keylen = 3;
+  if (n0 >= 2 && arg1->tag == LUA_TSTRING && arg1->u.s->len > 0) {
+    *keyd = (const unsigned char *)arg1->u.s->data;
+    *keylen = arg1->u.s->len;
+  }
+}
+
+/* Encrypt(str [, key]) -> base64 ciphertext | nil,msg */
+static int c_encrypt_fn(lua_State *L) {
+  int n0 = top(L);
+  TValue a0, a1;
+  a0.tag = LUA_TNIL; a0.u.n = 0;
+  a1.tag = LUA_TNIL; a1.u.n = 0;
+  if (n0 > 0) a0 = stack(L)[0];
+  if (n0 > 1) a1 = stack(L)[1];
+  top(L) = 0;
+  if (a0.tag != LUA_TSTRING)
+    return cipher_push_nil_err(L, "Encrypt: string expected");
+  const unsigned char *keyd;
+  size_t keylen;
+  cipher_get_key(&a1, n0, &keyd, &keylen);
+  size_t rawlen = 0;
+  unsigned char *raw = cipher_encrypt_buf(
+      keyd, keylen, (const unsigned char *)a0.u.s->data, a0.u.s->len, &rawlen);
+  char *b64 = (char *)malloc(rawlen * 4 / 3 + 8);
+  b64_encode(raw, rawlen, b64);
+  int r = cipher_push_str(L, b64, strlen(b64));
+  free(raw);
+  free(b64);
+  return r;
+}
+
+/* Decrypt(ciphertext [, key]) -> plaintext | nil,msg */
+static int c_decrypt_fn(lua_State *L) {
+  int n0 = top(L);
+  TValue a0, a1;
+  a0.tag = LUA_TNIL; a0.u.n = 0;
+  a1.tag = LUA_TNIL; a1.u.n = 0;
+  if (n0 > 0) a0 = stack(L)[0];
+  if (n0 > 1) a1 = stack(L)[1];
+  top(L) = 0;
+  if (a0.tag != LUA_TSTRING)
+    return cipher_push_nil_err(L, "Decrypt: string expected");
+  const unsigned char *keyd;
+  size_t keylen;
+  cipher_get_key(&a1, n0, &keyd, &keylen);
+  size_t plen = 0;
+  unsigned char *plain = cipher_decrypt_text(keyd, keylen, a0.u.s->data,
+                                             a0.u.s->len, &plen);
+  if (!plain)
+    return cipher_push_nil_err(L, "Decrypt: wrong key or corrupted data");
+  int r = cipher_push_str(L, (const char *)plain, plen);
+  free(plain);
+  return r;
+}
+
+/* EncryptFile(path [, key]) -> base64 ciphertext of file contents | nil,msg */
+static int c_encrypt_file_fn(lua_State *L) {
+  int n0 = top(L);
+  TValue a0, a1;
+  a0.tag = LUA_TNIL; a0.u.n = 0;
+  a1.tag = LUA_TNIL; a1.u.n = 0;
+  if (n0 > 0) a0 = stack(L)[0];
+  if (n0 > 1) a1 = stack(L)[1];
+  top(L) = 0;
+  if (a0.tag != LUA_TSTRING)
+    return cipher_push_nil_err(L, "EncryptFile: path string expected");
+  size_t flen = 0;
+  unsigned char *data = cipher_read_file(a0.u.s->data, &flen);
+  if (!data) {
+    char msg[1100];
+    snprintf(msg, sizeof(msg), "EncryptFile: cannot open file '%s'", a0.u.s->data);
+    return cipher_push_nil_err(L, msg);
+  }
+  const unsigned char *keyd;
+  size_t keylen;
+  cipher_get_key(&a1, n0, &keyd, &keylen);
+  size_t rawlen = 0;
+  unsigned char *raw = cipher_encrypt_buf(keyd, keylen, data, flen, &rawlen);
+  free(data);
+  char *b64 = (char *)malloc(rawlen * 4 / 3 + 8);
+  b64_encode(raw, rawlen, b64);
+  int r = cipher_push_str(L, b64, strlen(b64));
+  free(raw);
+  free(b64);
+  return r;
+}
+
+/* DecryptFile(path [, key]) -> plaintext of an encrypted file | nil,msg */
+static int c_decrypt_file_fn(lua_State *L) {
+  int n0 = top(L);
+  TValue a0, a1;
+  a0.tag = LUA_TNIL; a0.u.n = 0;
+  a1.tag = LUA_TNIL; a1.u.n = 0;
+  if (n0 > 0) a0 = stack(L)[0];
+  if (n0 > 1) a1 = stack(L)[1];
+  top(L) = 0;
+  if (a0.tag != LUA_TSTRING)
+    return cipher_push_nil_err(L, "DecryptFile: path string expected");
+  size_t flen = 0;
+  unsigned char *data = cipher_read_file(a0.u.s->data, &flen);
+  if (!data) {
+    char msg[1100];
+    snprintf(msg, sizeof(msg), "DecryptFile: cannot open file '%s'", a0.u.s->data);
+    return cipher_push_nil_err(L, msg);
+  }
+  const unsigned char *keyd;
+  size_t keylen;
+  cipher_get_key(&a1, n0, &keyd, &keylen);
+  size_t plen = 0;
+  unsigned char *plain =
+      cipher_decrypt_text(keyd, keylen, (const char *)data, flen, &plen);
+  free(data);
+  if (!plain)
+    return cipher_push_nil_err(L, "DecryptFile: wrong key or corrupted data");
+  int r = cipher_push_str(L, (const char *)plain, plen);
+  free(plain);
+  return r;
+}
+
+/* LoadEncrypt(strOrPath [, key]) -> plaintext | nil,msg
+ * If the argument decodes to PFK1-magic ciphertext it is decrypted as a
+ * string; otherwise it is treated as a file path whose contents are the
+ * ciphertext (whitespace tolerant). */
+static int c_load_encrypt_fn(lua_State *L) {
+  int n0 = top(L);
+  TValue a0, a1;
+  a0.tag = LUA_TNIL; a0.u.n = 0;
+  a1.tag = LUA_TNIL; a1.u.n = 0;
+  if (n0 > 0) a0 = stack(L)[0];
+  if (n0 > 1) a1 = stack(L)[1];
+  top(L) = 0;
+  if (a0.tag != LUA_TSTRING)
+    return cipher_push_nil_err(L, "LoadEncrypt: string expected");
+  const unsigned char *keyd;
+  size_t keylen;
+  cipher_get_key(&a1, n0, &keyd, &keylen);
+  if (cipher_text_has_magic(a0.u.s->data, a0.u.s->len)) {
+    size_t plen = 0;
+    unsigned char *plain = cipher_decrypt_text(keyd, keylen, a0.u.s->data,
+                                               a0.u.s->len, &plen);
+    if (!plain)
+      return cipher_push_nil_err(L, "LoadEncrypt: wrong key or corrupted data");
+    int r = cipher_push_str(L, (const char *)plain, plen);
+    free(plain);
+    return r;
+  }
+  size_t flen = 0;
+  unsigned char *data = cipher_read_file(a0.u.s->data, &flen);
+  if (!data) {
+    char msg[1100];
+    snprintf(msg, sizeof(msg),
+             "LoadEncrypt: cannot open file '%s' (not encrypted data)", a0.u.s->data);
+    return cipher_push_nil_err(L, msg);
+  }
+  size_t plen = 0;
+  unsigned char *plain =
+      cipher_decrypt_text(keyd, keylen, (const char *)data, flen, &plen);
+  free(data);
+  if (!plain)
+    return cipher_push_nil_err(L, "LoadEncrypt: wrong key or not encrypted data");
+  int r = cipher_push_str(L, (const char *)plain, plen);
+  free(plain);
+  return r;
+}
+
+static void set_cfunc_global_cipher(lua_State *L, const char *name, lua_CFunction f) {
+  TValue key, val;
+  T_String *s = intern_string(L, name, (unsigned int)strlen(name));
+  setstrvalue(&key, s);
+  T_Closure *cl = (T_Closure *)malloc(sizeof(T_Closure));
+  cl->isC = 1;
+  cl->u.c.f = f;
+  cl->u.c.nup = 0;
+  cl->u.c.upval = NULL;
+  setclvalue(&val, cl);
+  table_set(L, L->gtable, &key, &val);
+}
+
+void luaopen_crypto(lua_State *L) {
+  T_Table *lib = get_subtable(L, "crypto");
+  set_cfunc_in_table(L, lib, "encrypt", c_encrypt_fn);
+  set_cfunc_in_table(L, lib, "decrypt", c_decrypt_fn);
+  set_cfunc_in_table(L, lib, "encryptfile", c_encrypt_file_fn);
+  set_cfunc_in_table(L, lib, "decryptfile", c_decrypt_file_fn);
+  set_cfunc_in_table(L, lib, "loadencrypt", c_load_encrypt_fn);
+  set_cfunc_global_cipher(L, "Encrypt", c_encrypt_fn);
+  set_cfunc_global_cipher(L, "Decrypt", c_decrypt_fn);
+  set_cfunc_global_cipher(L, "EncryptFile", c_encrypt_file_fn);
+  set_cfunc_global_cipher(L, "DecryptFile", c_decrypt_file_fn);
+  set_cfunc_global_cipher(L, "LoadEncrypt", c_load_encrypt_fn);
+}
+
 /* register */
 void luaopen_string(lua_State *L) {
   T_Table *lib = get_subtable(L, "string");

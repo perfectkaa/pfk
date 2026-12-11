@@ -1,0 +1,44 @@
+-- EncryptFile / DecryptFile / LoadEncrypt(path) tests
+local ok = true
+local function check(name, got, want)
+  if got ~= want then
+    print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want))
+    ok = false
+  else
+    print("PASS " .. name)
+  end
+end
+
+-- fixture
+local fixture = "line one\nline two\nend"
+local f = io.open("tests/_crypto_fixture.txt", "w")
+io.write(f, fixture)
+io.close(f)
+
+-- EncryptFile -> string -> LoadEncrypt (str path)
+local c = EncryptFile("tests/_crypto_fixture.txt")
+check("encfile nonempty", #c > 0, true)
+check("LoadEncrypt str", LoadEncrypt(c), fixture)
+check("Decrypt str", Decrypt(c), fixture)
+
+-- write ciphertext to .enc file, read it back via path
+local f2 = io.open("tests/_crypto_fixture.enc", "w")
+io.write(f2, c)
+io.close(f2)
+check("LoadEncrypt enc path", LoadEncrypt("tests/_crypto_fixture.enc"), fixture)
+check("DecryptFile", DecryptFile("tests/_crypto_fixture.enc"), fixture)
+
+-- raw (unencrypted) file must NOT decrypt
+local b, err = DecryptFile("tests/_crypto_fixture.txt")
+check("raw file -> nil", b, nil)
+check("raw file err", err ~= nil, true)
+
+-- wrong key
+local cw = EncryptFile("tests/_crypto_fixture.txt", "keyA")
+check("wrong key file -> nil", LoadEncrypt(cw, "keyB"), nil)
+check("right key file", LoadEncrypt(cw, "keyA"), fixture)
+
+-- cleanup
+os.remove("tests/_crypto_fixture.enc")
+
+print(ok and "crypto-file: ALL OK" or "crypto-file: FAILURES")

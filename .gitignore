@@ -25,6 +25,8 @@ tmp/
 # Ad-hoc debug/probe test scratch files (not part of the `make test` suite)
 tests/_*.pfk
 tests/_*.c
+tests/_*.txt
+tests/_*.enc
 tests/opcheck.c
 tests/__pycache__/
 
