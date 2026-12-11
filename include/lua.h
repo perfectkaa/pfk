@@ -25,7 +25,7 @@ extern "C" {
 #define PFK_VERSION_MINOR   4
 #define PFK_VERSION_RELEASE 0
 #ifndef PFK_VERSION
-#define PFK_VERSION "PFK 1.0"
+#define PFK_VERSION "PFK 5.4"
 #endif
 #ifndef PFK_VERSION_NUM
 #define PFK_VERSION_NUM    504
