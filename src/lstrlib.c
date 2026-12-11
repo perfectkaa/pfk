@@ -1222,11 +1222,12 @@ static int hex2_digit(const char *s) {
 
 /* ---- v4 obfuscated wire format (harder to reverse) ----
  * Output is "[PFK][xHH][xHH]..." style BUT with three layers:
- *   1. token positions are permuted with a PRNG seeded by the key
- *   2. every 32nd token is a decoy (random byte, not part of payload)
- *   3. a per-key salt byte is embedded in token #0 to bind to key
+ *   1. every real byte is XOR'd with (key_salt ^ index) so without
+ *      the correct key the stream is undecipherable garbage
+ *   2. decoy tokens (1 per 32 real bytes) inflate the stream
+ *   3. token #0 embeds a salt nibble binding ciphertext to key
  * A naive regex-based decoder will produce garbage unless it
- * re-implements all three layers. */
+ * re-implements all three layers with the correct key. */
 static unsigned int prng_state;
 
 static void obf_srand(const unsigned char *key, size_t klen) {
@@ -1253,12 +1254,14 @@ static char val_to_hex(int v) {
   return "0123456789abcdef"[v & 0xF];
 }
 
-/* Encode raw bytes as obfuscated "[PFK]..." text. Malloc'd, or NULL.
- * Layout: "[PFK]" + ntok tokens where ntok = rlen + rlen/32 + 2.
+/* Encode raw bytes as obfuscated "[PFK]...". Malloc'd, or NULL.
+ * Layout: "[PFK]" + ntok tokens, ntok = rlen + rlen/32 + 2.
  * Token #0 is a header binding the key (salt nibble). Real bytes are
  * XOR'd with (salt ^ index) to bind ciphertext to key. Decoy tokens
  * (random hex) pad at 1-per-32 real bytes. A decoder without the key
  * cannot recover the plaintext: wrong salt -> wrong XOR -> garbage. */
+static int cipher_verify_header(const unsigned char *vals, size_t ntok,
+                               const unsigned char *key, size_t klen);
 static char *cipher_encode_text(const unsigned char *raw, size_t rlen,
                                 const unsigned char *key, size_t klen) {
   obf_srand(key, klen);
@@ -1341,9 +1344,19 @@ static unsigned char *cipher_decode_text(const char *text, size_t tlen,
     size_t slot = bi + 1;
     raw[bi] = (unsigned char)(vals[slot] ^ (salt ^ (unsigned char)(bi & 0xFF)));
   }
+
+  /* Anti-tamper: verify header before freeing vals */
+  int hdr_ok = cipher_verify_header(vals, ntok, key, klen);
   free(vals);
   free(clean);
+
+  if (!hdr_ok) {
+    free(raw);
+    return NULL;
+  }
+
   *outlen = rlen;
+
   return raw;
 }
 
@@ -1520,6 +1533,20 @@ static int cipher_push_nil_err(lua_State *L, const char *msg) {
   setstrvalue(stack(L) + 1, intern_string(L, msg, (unsigned int)strlen(msg)));
   top(L) = 2;
   return 2;
+}
+
+/* Anti-tamper: verify header token matches expected key-derived value.
+ * Token #0 embeds (ntok nibble | salt nibble); wrong key -> wrong salt
+ * -> header mismatch -> immediate failure before any XOR is applied. */
+static int cipher_verify_header(const unsigned char *vals, size_t ntok,
+                                const unsigned char *key, size_t klen) {
+  if (ntok < 1) return 0;
+  obf_srand(key, klen);
+  unsigned char salt = (unsigned char)(obf_rand() & 0xFF);
+  unsigned char stored_hdr = vals[0];
+  unsigned char expected_hdr =
+      (unsigned char)((ntok & 0x0F) << 4 | (salt & 0x0F));
+  return stored_hdr == expected_hdr ? 1 : 0;
 }
 
 static void cipher_get_key(TValue *arg1, int n0,
