@@ -238,6 +238,19 @@ Full module reference. "New" marks additions in the latest release.
 | `string.trim(s)` | new | strips leading/trailing whitespace |
 | `string.startswith(s, p)` | new | returns true/false |
 | `string.endswith(s, p)` | new | returns true/false |
+| `string.dump(s, fmt)` | new | `fmt`: `"base64"` (default) / `"hex"` / `"utf8"` — encode to safe text |
+| `string.undump(s, fmt)` | new | decode `dump` output; default `base64` |
+| `string.base64(s)` / `string.base64decode(s)` | new | base64 encode / decode |
+| `string.hex(s)` / `string.hexdecode(s)` | new | lowercase hex encode / decode |
+| `string.escape(s)` / `string.unescape(s)` | new | `\u00XX` escape non-ASCII; decode `\uXXXX` + common escapes |
+| `string.sha256(s)` | new | 64-char hex SHA-256 digest (full implementation) |
+| `string.md5(s)` | new | 32-char hex MD5 digest (full implementation) |
+| `string.crc32(s)` | new | CRC-32 (IEEE 802.3), returns number |
+| `string.crc32b(s, seed)` | new | CRC-32 with custom initial value |
+| `string.fnv1a(s)` | new | FNV-1a 32-bit hash, fast, good for checksums |
+| `string.xorkey(s, key)` | new | byte-wise XOR, key repeats; round-trip by calling again |
+| `string.aeslike(s, key)` | new | AES-style block XOR stream (toy cipher, demo use) |
+| `string.encrypt(s, key)` / `string.decrypt(s, key)` | new | base64(xorkey(s, key)) / xorkey(base64decode(s), key) |
 
 Method-style works too: `s:upper()`, `("x"):rep(3)`.
 

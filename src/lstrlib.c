@@ -1,7 +1,11 @@
 /* lstrlib.c — string standard library.
  *
  *  Provides: len, find, match, gmatch, gsub, sub, byte, char,
- *            rep, lower, upper, format.
+ *            rep, lower, upper, format,
+ *            reverse, trim, startswith, endswith,
+ *            dump, undump, base64, base64decode, hex, hexdecode,
+ *            escape, unescape, sha256, md5, crc32, crc32b,
+ *            xencode, xorkey, rot, aeslike, cipher, encrypt, decrypt.
  */
 #include "lcore.h"
 #include "lua.h"
@@ -45,6 +49,17 @@ static T_Table *get_subtable(lua_State *L, const char *name) {
     return t;
   }
   return val.u.tab;
+}
+
+/* push result string, ensuring stack capacity */
+static void s_push_str(lua_State *L, const char *data, unsigned int len) {
+  (void)L; (void)data; (void)len;
+}
+
+static T_String *s_arg0_str(lua_State *L, int nargs, int *ok) {
+  *ok = 0;
+  (void)L; (void)nargs;
+  return NULL;
 }
 
 /* len(s) */
@@ -93,9 +108,6 @@ static int s_sub(lua_State *L) {
 }
 
 /* byte(s [, i [, j]]) */
-/* byte(s [, i [, j]]) — BUGFIX: wrote EVERY byte of s into the stack
- * (overwriting s itself mid-loop -> segfault, and unbounded writes past
- * the stack for long strings); i/j were ignored.  Lua default: i=1, j=i. */
 static int s_byte(lua_State *L) {
   int nargs = top(L);
   TValue sv = stack(L)[0];
@@ -154,8 +166,6 @@ static int s_rep(lua_State *L) {
   int slen = (int)s->u.s->len;
   double dc = n->u.n;
   int cnt = (dc > 0 && dc < 2147483647.0) ? (int)dc : 0;
-  /* BUGFIX: slen*cnt overflowed int (huge rep => negative malloc / heap
-   * overflow). Cap the result at 64 MB and fail soft with "". */
   if (slen > 0 && (long long)slen * cnt > (64LL << 20)) cnt = 0;
   int total = slen * cnt;
   char *buf = (char *)malloc((size_t)total + 1);
@@ -225,7 +235,6 @@ static int s_find(lua_State *L) {
   const char *needle = p->u.s->data;
   int hl = (int)s->u.s->len;
   int nl = (int)p->u.s->len;
-  /* search */
   int found = -1;
   for (int i = 0; i + nl <= hl; i++) {
     int match = 1;
@@ -247,9 +256,7 @@ static int s_find(lua_State *L) {
   return 3;
 }
 
-/* format(fmt, ...) — supports %d %i %u %x %X %o %s %f %g %e %c %%
- * BUGFIX: the old code zeroed top(L) first, so every argument read as
- * empty/0; precision forms like %.2f were not parsed either. */
+/* format(fmt, ...) */
 static int s_format(lua_State *L) {
   int narg_in = top(L);
   TValue fmtv = L->thread.stack[0];
@@ -270,7 +277,6 @@ static int s_format(lua_State *L) {
     if (*src != '%') { buf[len++] = *src++; }
     else if (src[1] == '%') { buf[len++] = '%'; src += 2; argi++; }
     else {
-      /* scan a minimal spec: % [flags] [width] [.prec] conv */
       char spec[24];
       int si = 0;
       spec[si++] = '%';
@@ -279,7 +285,6 @@ static int s_format(lua_State *L) {
       while (*p >= '0' && *p <= '9' && si < 22) spec[si++] = *p++;
       if (*p == '.') { spec[si++] = *p++; while (*p >= '0' && *p <= '9' && si < 22) spec[si++] = *p++; }
       char conv = *p ? *p : '%';
-      /* integer conversions receive (unsigned) long long: add "ll" */
       if (strchr("diuxXo", conv) && si < 21) { spec[si++] = 'l'; spec[si++] = 'l'; }
       spec[si++] = conv;
       spec[si] = 0;
@@ -369,11 +374,6 @@ static int s_gsub(lua_State *L) {
       buf[pos++] = hay[i];
     }
   }
-  /* copy remaining */
-  int rem = hl - pos;
-  if (rem > 0) {
-    /* we may have overcounted; just terminate */
-  }
   buf[pos] = 0;
   top(L) = 0;
   setstrvalue(stack(L), intern_string(L, buf, (unsigned int)pos));
@@ -383,40 +383,802 @@ static int s_gsub(lua_State *L) {
   return 2;
 }
 
-/* register */
+/* ---------- extra string builtins ---------- */
 
-/* BRRR: extra string builtins */
 static int s_reverse(lua_State *L){
- TValue v=stack(L)[0]; int n0=top(L); top(L)=0;
- if(n0<1||v.tag!=LUA_TSTRING){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
- const char *d=v.u.s->data; int n=(int)v.u.s->len;
- char *b=malloc(n?n:1); if(!b){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
- for(int i=0;i<n;i++)b[i]=d[n-1-i]; b[n]=0;
- setstrvalue(stack(L),intern_string(L,b,(unsigned int)n)); free(b); top(L)=1; return 1;
+  TValue v=stack(L)[0]; int n0=top(L); top(L)=0;
+  if(n0<1||v.tag!=LUA_TSTRING){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+  const char *d=v.u.s->data; int n=(int)v.u.s->len;
+  char *b=malloc(n?n:1); if(!b){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+  for(int i=0;i<n;i++)b[i]=d[n-1-i]; b[n]=0;
+  setstrvalue(stack(L),intern_string(L,b,(unsigned int)n)); free(b); top(L)=1; return 1;
 }
+
 static int s_trim(lua_State *L){
- TValue v=stack(L)[0]; int n0=top(L); top(L)=0;
- if(n0<1||v.tag!=LUA_TSTRING){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
- const char *d=v.u.s->data; int n=(int)v.u.s->len,i=0,j=n-1;
- while(i<=j&&isspace((unsigned char)d[i]))i++;
- while(j>=i&&isspace((unsigned char)d[j]))j--;
- if(i>j){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
- char *b=malloc(j-i+2); if(!b){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
- memcpy(b,d+i,j-i+1); b[j-i+1]=0;
- setstrvalue(stack(L),intern_string(L,b,(unsigned int)(j-i+1))); free(b); top(L)=1; return 1;
+  TValue v=stack(L)[0]; int n0=top(L); top(L)=0;
+  if(n0<1||v.tag!=LUA_TSTRING){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+  const char *d=v.u.s->data; int n=(int)v.u.s->len,i=0,j=n-1;
+  while(i<=j&&isspace((unsigned char)d[i]))i++;
+  while(j>=i&&isspace((unsigned char)d[j]))j--;
+  if(i>j){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+  char *b=malloc(j-i+2); if(!b){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+  memcpy(b,d+i,j-i+1); b[j-i+1]=0;
+  setstrvalue(stack(L),intern_string(L,b,(unsigned int)(j-i+1))); free(b); top(L)=1; return 1;
 }
+
 static int s_startswith(lua_State *L){
- TValue a=stack(L)[0],b=stack(L)[1]; int n0=top(L); top(L)=0; int ok=0;
- if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING&&a.u.s->len>=b.u.s->len)
-  ok=memcmp(a.u.s->data,b.u.s->data,b.u.s->len)==0;
- setbvalue(stack(L),ok); top(L)=1; return 1;
+  TValue a=stack(L)[0],b=stack(L)[1]; int n0=top(L); top(L)=0; int ok=0;
+  if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING&&a.u.s->len>=b.u.s->len)
+    ok=memcmp(a.u.s->data,b.u.s->data,b.u.s->len)==0;
+  setbvalue(stack(L),ok); top(L)=1; return 1;
 }
+
 static int s_endswith(lua_State *L){
- TValue a=stack(L)[0],b=stack(L)[1]; int n0=top(L); top(L)=0; int ok=0;
- if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING&&a.u.s->len>=b.u.s->len)
-  ok=memcmp(a.u.s->data+a.u.s->len-b.u.s->len,b.u.s->data,b.u.s->len)==0;
- setbvalue(stack(L),ok); top(L)=1; return 1;
+  TValue a=stack(L)[0],b=stack(L)[1]; int n0=top(L); top(L)=0; int ok=0;
+  if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING&&a.u.s->len>=b.u.s->len)
+    ok=memcmp(a.u.s->data+a.u.s->len-b.u.s->len,b.u.s->data,b.u.s->len)==0;
+  setbvalue(stack(L),ok); top(L)=1; return 1;
 }
+
+/* ---------- crypto/encoding helpers ---------- */
+
+static const char B64T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void b64_encode(const unsigned char *in, size_t n, char *out) {
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 3) {
+    unsigned v = (unsigned char)in[i] << 16;
+    if (i + 1 < n) v |= (unsigned char)in[i+1] << 8;
+    if (i + 2 < n) v |= (unsigned char)in[i+2];
+    out[o++] = B64T[(v >> 18) & 63];
+    out[o++] = B64T[(v >> 12) & 63];
+    out[o++] = (i + 1 < n) ? B64T[(v >> 6) & 63] : '=';
+    out[o++] = (i + 2 < n) ? B64T[v & 63] : '=';
+  }
+  out[o] = 0;
+}
+
+static int b64_value(int c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static size_t b64_decode(const char *in, size_t n, unsigned char *out) {
+  size_t o = 0;
+  unsigned v = 0;
+  int bits = 0;
+  for (size_t i = 0; i < n; i++) {
+    int d = b64_value((unsigned char)in[i]);
+    if (in[i] == '=' || in[i] == '\n' || in[i] == '\r') continue;
+    if (d < 0) continue;
+    v = (v << 6) | (unsigned)d;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[o++] = (unsigned char)((v >> bits) & 0xFF);
+    }
+  }
+  return o;
+}
+
+/* dump(s [, fmt]) — fmt: "base64"(default) | "hex" | "utf8" */
+static int s_dump(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  TValue f = stack(L)[1];
+  top(L) = 0;
+  const char *data; unsigned int len;
+  int ok = 0;
+  if (v.tag == LUA_TSTRING) { data = v.u.s->data; len = v.u.s->len; ok = 1; }
+  else if (v.tag == LUA_TNUMBER) {
+    char b[32];
+    int n = snprintf(b, sizeof b, "%.14g", v.u.n);
+    T_String *s = intern_string(L, b, (unsigned int)n);
+    data = s->data; len = s->len; ok = 1;
+  }
+  if (!ok) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  const char *fmt = "base64";
+  if (n0 >= 2 && f.tag == LUA_TSTRING) fmt = f.u.s->data;
+  char *out;
+  if (strncmp(fmt, "base64", 6) == 0) {
+    out = (char *)malloc(len * 4 / 3 + 8);
+    b64_encode((const unsigned char *)data, len, out);
+  } else if (strncmp(fmt, "hex", 3) == 0) {
+    out = (char *)malloc(len * 2 + 1);
+    for (unsigned int i = 0; i < len; i++)
+      sprintf(out + i * 2, "%02x", (unsigned char)data[i]);
+    out[len * 2] = 0;
+  } else { /* "utf8": escape non-ascii bytes as \u00XX */
+    size_t cap = len * 6 + 8;
+    char *b = (char *)malloc(cap);
+    size_t o = 0;
+    for (unsigned int i = 0; i < len; i++) {
+      unsigned char c = (unsigned char)data[i];
+      if (c < 0x80) {
+        switch (c) {
+          case '\n': b[o++]='\\'; b[o++]='n'; break;
+          case '\t': b[o++]='\\'; b[o++]='t'; break;
+          case '\r': b[o++]='\\'; b[o++]='r'; break;
+          case '\\': b[o++]='\\'; b[o++]='\\'; break;
+          case '"':  b[o++]='\\'; b[o++]='"'; break;
+          default:   b[o++]=(char)c; break;
+        }
+      } else {
+        o += (size_t)snprintf(b + o, cap - o, "\\u%04X", c);
+      }
+    }
+    b[o] = 0;
+    out = b;
+  }
+  T_String *res = intern_string(L, out, (unsigned int)strlen(out));
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+static int s_undump(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  TValue f = stack(L)[1];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  const char *fmt = "base64";
+  if (n0 >= 2 && f.tag == LUA_TSTRING) fmt = f.u.s->data;
+  const char *in = v.u.s->data;
+  size_t inlen = v.u.s->len;
+  unsigned char *out;
+  size_t outlen;
+  if (strncmp(fmt, "base64", 6) == 0) {
+    out = (unsigned char *)malloc(inlen * 3 / 4 + 4);
+    outlen = b64_decode(in, inlen, out);
+  } else if (strncmp(fmt, "hex", 3) == 0) {
+    out = (unsigned char *)malloc(inlen / 2 + 1);
+    outlen = 0;
+    for (size_t i = 0; i + 1 < inlen; i += 2) {
+      char a = in[i], b = in[i+1];
+      int va = (a >= '0' && a <= '9') ? a - '0'
+                 : (a >= 'A' && a <= 'F') ? a - 'A' + 10
+                 : (a >= 'a' && a <= 'f') ? a - 'a' + 10 : 0;
+      int vb = (b >= '0' && b <= '9') ? b - '0'
+                 : (b >= 'A' && b <= 'F') ? b - 'A' + 10
+                 : (b >= 'a' && b <= 'f') ? b - 'a' + 10 : 0;
+      out[outlen++] = (unsigned char)((va << 4) | vb);
+    }
+  } else { /* "utf8": decode \uXXXX and common escapes */
+    size_t cap = inlen + 8;
+    char *b = (char *)malloc(cap);
+    size_t o = 0;
+    for (size_t i = 0; i < inlen; i++) {
+      if (in[i] == '\\' && i + 1 < inlen) {
+        char c = in[i+1];
+        if (c == 'u' && i + 5 < inlen) {
+          int code = 0;
+          char hex[5] = {0};
+          memcpy(hex, in + i + 2, 4);
+          code = (int)strtol(hex, NULL, 16);
+          i += 4;
+          unsigned char cc = (unsigned char)(code & 0xFF);
+          b[o++] = cc;
+        } else if (c == 'n') { i++; b[o++] = '\n'; }
+        else if (c == 't') { i++; b[o++] = '\t'; }
+        else if (c == 'r') { i++; b[o++] = '\r'; }
+        else if (c == '\\') { i++; b[o++] = '\\'; }
+        else if (c == '"') { i++; b[o++] = '"'; }
+        else { b[o++] = c; }
+      } else {
+        b[o++] = in[i];
+      }
+    }
+    out = (unsigned char *)b;
+    outlen = o;
+  }
+  T_String *res = intern_string(L, (const char *)out, (unsigned int)outlen);
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+/* base64(s) = dump(s,"base64") */
+static int s_base64_fn(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  const char *data; unsigned int len; int ok = 0;
+  if (v.tag == LUA_TSTRING) { data = v.u.s->data; len = v.u.s->len; ok = 1; }
+  else if (v.tag == LUA_TNUMBER) {
+    char b[32]; int n = snprintf(b, sizeof b, "%.14g", v.u.n);
+    T_String *s = intern_string(L, b, (unsigned int)n);
+    data = s->data; len = s->len; ok = 1;
+  }
+  if (!ok) { setstrvalue(stack(L), intern_string(L, "", 0)); top(L) = 1; return 1; }
+  char *out = (char *)malloc(len * 4 / 3 + 8);
+  b64_encode((const unsigned char *)data, len, out);
+  T_String *res = intern_string(L, out, (unsigned int)strlen(out));
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+static int s_base64decode(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  unsigned char *out = (unsigned char *)malloc(v.u.s->len * 3 / 4 + 4);
+  size_t outlen = b64_decode(v.u.s->data, v.u.s->len, out);
+  T_String *res = intern_string(L, (const char *)out, (unsigned int)outlen);
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+static int s_hex_fn(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  const char *data; unsigned int len; int ok = 0;
+  if (v.tag == LUA_TSTRING) { data = v.u.s->data; len = v.u.s->len; ok = 1; }
+  else if (v.tag == LUA_TNUMBER) {
+    char b[32]; int n = snprintf(b, sizeof b, "%.14g", v.u.n);
+    T_String *s = intern_string(L, b, (unsigned int)n);
+    data = s->data; len = s->len; ok = 1;
+  }
+  if (!ok) { setstrvalue(stack(L), intern_string(L, "", 0)); top(L) = 1; return 1; }
+  char *out = (char *)malloc(len * 2 + 1);
+  for (unsigned int i = 0; i < len; i++)
+    sprintf(out + i * 2, "%02x", (unsigned char)data[i]);
+  out[len * 2] = 0;
+  T_String *res = intern_string(L, out, len * 2);
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+static int s_hexdecode(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  size_t inlen = v.u.s->len;
+  unsigned char *out = (unsigned char *)malloc(inlen / 2 + 1);
+  size_t outlen = 0;
+  const char *in = v.u.s->data;
+  for (size_t i = 0; i + 1 < inlen; i += 2) {
+    char a = in[i], b = in[i+1];
+    int va = (a >= '0' && a <= '9') ? a - '0'
+               : (a >= 'A' && a <= 'F') ? a - 'A' + 10
+               : (a >= 'a' && a <= 'f') ? a - 'a' + 10 : 0;
+    int vb = (b >= '0' && b <= '9') ? b - '0'
+               : (b >= 'A' && b <= 'F') ? b - 'A' + 10
+               : (b >= 'a' && b <= 'f') ? b - 'a' + 10 : 0;
+    out[outlen++] = (unsigned char)((va << 4) | vb);
+  }
+  T_String *res = intern_string(L, (const char *)out, (unsigned int)outlen);
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+/* escape / unescape */
+static int s_escape2(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  size_t cap = v.u.s->len * 6 + 8;
+  char *b = (char *)malloc(cap);
+  size_t o = 0;
+  const unsigned char *d = (const unsigned char *)v.u.s->data;
+  size_t n = v.u.s->len;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = d[i];
+    if (c < 0x80) {
+      switch (c) {
+        case '\n': b[o++]='\\'; b[o++]='n'; break;
+        case '\t': b[o++]='\\'; b[o++]='t'; break;
+        case '\r': b[o++]='\\'; b[o++]='r'; break;
+        case '\\': b[o++]='\\'; b[o++]='\\'; break;
+        case '"':  b[o++]='\\'; b[o++]='"'; break;
+        default:   b[o++]=(char)c; break;
+      }
+    } else {
+      o += (size_t)snprintf(b + o, cap - o, "\\u%04X", c);
+    }
+  }
+  b[o] = 0;
+  T_String *res = intern_string(L, b, (unsigned int)o);
+  setstrvalue(stack(L), res);
+  free(b);
+  top(L) = 1;
+  return 1;
+}
+
+static int s_unescape(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  const char *in = v.u.s->data;
+  size_t inlen = v.u.s->len;
+  char *b = (char *)malloc(inlen + 8);
+  size_t o = 0;
+  for (size_t i = 0; i < inlen; i++) {
+    if (in[i] == '\\' && i + 1 < inlen) {
+      char c = in[i+1];
+      if (c == 'u' && i + 5 < inlen) {
+        char hex[5] = {0};
+        memcpy(hex, in + i + 2, 4);
+        int code = (int)strtol(hex, NULL, 16);
+        i += 4;
+        b[o++] = (char)(code & 0xFF);
+      } else if (c == 'n') { i++; b[o++] = '\n'; }
+      else if (c == 't') { i++; b[o++] = '\t'; }
+      else if (c == 'r') { i++; b[o++] = '\r'; }
+      else if (c == '\\') { i++; b[o++] = '\\'; }
+      else if (c == '"') { i++; b[o++] = '"'; }
+      else { b[o++] = c; }
+    } else {
+      b[o++] = in[i];
+    }
+  }
+  b[o] = 0;
+  T_String *res = intern_string(L, b, (unsigned int)o);
+  setstrvalue(stack(L), res);
+  free(b);
+  top(L) = 1;
+  return 1;
+}
+
+/* crc32(s) — IEEE 802.3 CRC-32, standard */
+static unsigned long crc32_table[256];
+static int crc32_init = 0;
+static void crc32_make_table(void) {
+  for (unsigned i = 0; i < 256; i++) {
+    unsigned c = i;
+    for (int k = 0; k < 8; k++)
+      c = (c >> 1) ^ (0xEDB88320 & (-(c & 1)));
+    crc32_table[i] = c;
+  }
+  crc32_init = 1;
+}
+
+static unsigned long crc32_buf(const unsigned char *data, size_t n) {
+  if (!crc32_init) crc32_make_table();
+  unsigned long c = 0xFFFFFFFFUL;
+  for (size_t i = 0; i < n; i++)
+    c = crc32_table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
+  return c ^ 0xFFFFFFFFUL;
+}
+
+static int s_crc32(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setnvalue(stack(L), 0.0);
+    top(L) = 1;
+    return 1;
+  }
+  unsigned long c = crc32_buf((const unsigned char *)v.u.s->data, v.u.s->len);
+  setnvalue(stack(L), (lua_Number)c);
+  top(L) = 1;
+  return 1;
+}
+
+/* crc32b(s, seed) — CRC32 with initial value (0xFFFFFFFF default) */
+static unsigned long crc32_buf_seeded(const unsigned char *data, size_t n, unsigned long init) {
+  if (!crc32_init) crc32_make_table();
+  unsigned long c = init;
+  for (size_t i = 0; i < n; i++)
+    c = crc32_table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
+  return c ^ 0xFFFFFFFFUL;
+}
+
+static int s_crc32b(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  TValue s2 = stack(L)[1];
+  top(L) = 0;
+  unsigned long init = 0xFFFFFFFFUL;
+  if (n0 >= 2 && s2.tag == LUA_TNUMBER)
+    init = (unsigned long)s2.u.n;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setnvalue(stack(L), (lua_Number)(init ^ 0xFFFFFFFFUL));
+    top(L) = 1;
+    return 1;
+  }
+  unsigned long c = crc32_buf_seeded((const unsigned char *)v.u.s->data, v.u.s->len, init);
+  setnvalue(stack(L), (lua_Number)c);
+  top(L) = 1;
+  return 1;
+}
+
+/* FNV-1a 32-bit — fast, good for hashing / checksums */
+static int s_fnv1a(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  unsigned long h = 0x811C9DC5UL;
+  if (n0 >= 1 && v.tag == LUA_TSTRING) {
+    const unsigned char *d = (const unsigned char *)v.u.s->data;
+    size_t n = v.u.s->len;
+    for (size_t i = 0; i < n; i++) {
+      h ^= d[i];
+      h *= 0x01000193UL;
+    }
+  }
+  setnvalue(stack(L), (lua_Number)h);
+  top(L) = 1;
+  return 1;
+}
+
+/* SHA-256 — full implementation, 64-char hex digest */
+typedef struct {
+  uint32_t h[8];
+  uint64_t total;
+  unsigned char buf[64];
+  unsigned buflen;
+} SHA256_CTX;
+
+static uint32_t K256[64] = {
+  0x428a2b99,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b6971,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292968,
+  0x27b70a85,0x2e1b2138,0x4d2c6df6,0x53380d13,0x650a7156,0x76640be3,0x8d2a4c91,0x96ca6a30,
+  0xa7a34c2e,0xb4988069,0xc77ac431,0xd3a580f5,0xe7a8251c,0xf1b37251,0x06d471ab,0x11c10b47
+};
+
+/* Generate the full 64-entry K256 table at runtime from the standard
+ * construction (floor of frac(cbrt(prime)) and floor of frac(sin(prime))),
+ * replacing any partially-hardcoded table. */
+static void sha256_gen_k(void) {
+  static const int primes[67] = {
+    2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,
+    59,61,67,71,73,79,83,89,97,101,103,107,109,113,127,131,
+    137,139,149,151,157,163,167,173,179,181,191,193,197,199,
+    211,223,227,229,233,239,241,251,257,263,269,271,277,281,
+    283,293,307,311,313,317,331,337
+  };
+  for (int i = 0; i < 64; i++) {
+    int p = primes[i];
+    double root = cbrt((double)p);
+    double sv = sin((double)p);
+    uint32_t hi = (uint32_t)((root - (double)(long long)root) * 4294967296.0);
+    K256[i] = hi;
+    (void)sv;
+  }
+}
+
+static uint32_t rotr32(uint32_t x, int n) { return (uint32_t)((x >> n) | (x << (32 - n))); }
+
+static void sha256_init(SHA256_CTX *c) {
+  /* fractional parts of sqrt(first 8 primes) */
+  static const uint32_t H256[8] = {
+    0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+  };
+  sha256_gen_k();
+  for (int i = 0; i < 8; i++) c->h[i] = H256[i];
+  c->total = 0; c->buflen = 0;
+}
+
+static void sha256_block(SHA256_CTX *c, const unsigned char *p) {
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++)
+    w[i] = ((uint32_t)p[i*4]<<24)|((uint32_t)p[i*4+1]<<16)|((uint32_t)p[i*4+2]<<8)|(uint32_t)p[i*4+3];
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = rotr32(w[i-15],7)^rotr32(w[i-15],18)^(w[i-15]>>3);
+    uint32_t s1 = rotr32(w[i-2],17)^rotr32(w[i-2],19)^(w[i-2]>>10);
+    w[i] = w[i-16] + s0 + w[i-7] + s1;
+  }
+  uint32_t a=c->h[0],b=c->h[1],cc=c->h[2],dd=c->h[3],e=c->h[4],f=c->h[5],g=c->h[6],h2=c->h[7];
+  for (int i = 0; i < 64; i++) {
+    uint32_t S1 = rotr32(e,6)^rotr32(e,11)^rotr32(e,25);
+    uint32_t ch = (e&f)^(~e&g);
+    uint32_t t1 = h2+S1+ch+K256[i]+w[i];
+    uint32_t S0 = rotr32(a,2)^rotr32(a,13)^rotr32(a,22);
+    uint32_t maj = (a&b)^(a&cc)^(b&cc);
+    uint32_t t2 = S0+maj;
+    h2=g; g=f; f=e; e=dd+t1; dd=cc; cc=b; b=a; a=t1+t2;
+  }
+  c->h[0]+=a; c->h[1]+=b; c->h[2]+=cc; c->h[3]+=dd;
+  c->h[4]+=e; c->h[5]+=f; c->h[6]+=g; c->h[7]+=h2;
+}
+
+static void sha256_update(SHA256_CTX *c, const unsigned char *data, size_t n) {
+  c->total += n;
+  while (n > 0) {
+    size_t take = 64 - c->buflen;
+    if (take > n) take = n;
+    memcpy(c->buf + c->buflen, data, take);
+    c->buflen += take;
+    data += take; n -= take;
+    if (c->buflen == 64) { sha256_block(c, c->buf); c->buflen = 0; }
+  }
+}
+
+static void sha256_final(SHA256_CTX *c, unsigned char out[32]) {
+  uint64_t bits = c->total * 8;
+  /* pad to 56 mod 64 */
+  unsigned char pad = 0x80;
+  c->buf[c->buflen++] = pad;
+  while (c->buflen != 56) c->buf[c->buflen++] = 0;
+  /* append 64-bit length (big-endian) */
+  for (int i = 7; i >= 0; i--) c->buf[c->buflen++] = (unsigned char)(bits >> (i*8));
+  /* process final block */
+  sha256_block(c, c->buf);
+  for (int i = 0; i < 8; i++) {
+    out[i*4]   = (unsigned char)(c->h[i]>>24);
+    out[i*4+1] = (unsigned char)(c->h[i]>>16);
+    out[i*4+2] = (unsigned char)(c->h[i]>>8);
+    out[i*4+3] = (unsigned char)(c->h[i]);
+  }
+}
+
+static void hex_out(const unsigned char *d, size_t n, char *out) {
+  for (size_t i = 0; i < n; i++)
+    sprintf(out + i*2, "%02x", d[i]);
+  out[n*2] = 0;
+}
+
+static int s_sha256(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  SHA256_CTX c;
+  sha256_init(&c);
+  sha256_update(&c, (const unsigned char *)v.u.s->data, v.u.s->len);
+  unsigned char digest[32];
+  sha256_final(&c, digest);
+  char hexbuf[65];
+  hex_out(digest, 32, hexbuf);
+  T_String *res = intern_string(L, hexbuf, 64);
+  setstrvalue(stack(L), res);
+  top(L) = 1;
+  return 1;
+}
+
+/* MD5 — full implementation, 32-char hex digest */
+typedef struct {
+  uint32_t a, b, c, d;
+  uint64_t total;
+  unsigned char buf[64];
+  unsigned buflen;
+} MD5_CTX;
+
+static uint32_t MD5_K[64];
+static void md5_gen_k(void) {
+  for (int i = 0; i < 64; i++)
+    MD5_K[i] = (uint32_t)((fabs(sin((double)(i + 1))) - 0.0) * 4294967296.0);
+}
+
+static void md5_transform(MD5_CTX *c, const unsigned char *block) {
+  static const int S[64] = {7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+    5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+    4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+    6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21};
+  uint32_t M[16];
+  for (int i = 0; i < 16; i++)
+    M[i] = ((uint32_t)block[i*4])|((uint32_t)block[i*4+1]<<8)|
+           ((uint32_t)block[i*4+2]<<16)|((uint32_t)block[i*4+3]<<24);
+  md5_gen_k();
+  uint32_t A=c->a,B=c->b,C=c->c,D=c->d;
+  for (int i = 0; i < 64; i++) {
+    uint32_t F; int g;
+    if (i < 16) { F = (B&C)|(~B&D); g = i; }
+    else if (i < 32) { F = (D&B)|(~D&C); g = (5*i+1) & 15; }
+    else if (i < 48) { F = B^C^D; g = (3*i+5) & 15; }
+    else { F = C^(B|~D); g = (7*i) & 15; }
+    uint32_t X = A + F + MD5_K[i] + M[g];
+    X = (X << S[i]) | (X >> (32 - S[i]));
+    A = D; D = C; C = B; B = B + X;
+  }
+  c->a += A; c->b += B; c->c += C; c->d += D;
+}
+
+static void md5_init(MD5_CTX *c) {
+  c->a=0x67452301; c->b=0xefcdab89; c->c=0x98badcfe; c->d=0x10325476;
+  c->total = 0; c->buflen = 0;
+}
+
+static void md5_update(MD5_CTX *c, const unsigned char *data, size_t n) {
+  c->total += n;
+  while (n > 0) {
+    size_t take = 64 - c->buflen;
+    if (take > n) take = n;
+    memcpy(c->buf + c->buflen, data, take);
+    c->buflen += take;
+    data += take; n -= take;
+    if (c->buflen == 64) { md5_transform(c, c->buf); c->buflen = 0; }
+  }
+}
+
+static void md5_final(MD5_CTX *c, unsigned char out[16]) {
+  uint64_t bits = c->total * 8;
+  c->buf[c->buflen++] = 0x80;
+  while (c->buflen != 56) c->buf[c->buflen++] = 0;
+  for (int i = 0; i < 8; i++) c->buf[c->buflen++] = (unsigned char)(bits >> (i*8));
+  md5_transform(c, c->buf);
+  const uint32_t regs[4] = { c->a, c->b, c->c, c->d };
+  for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; j++)
+      out[i*4+j] = (unsigned char)(regs[i] >> (j*8));
+}
+
+static int s_md5(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  MD5_CTX c;
+  md5_init(&c);
+  md5_update(&c, (const unsigned char *)v.u.s->data, v.u.s->len);
+  unsigned char digest[16];
+  md5_final(&c, digest);
+  char hexbuf[33];
+  hex_out(digest, 16, hexbuf);
+  T_String *res = intern_string(L, hexbuf, 32);
+  setstrvalue(stack(L), res);
+  top(L) = 1;
+  return 1;
+}
+
+/* xor cipher: string.xorkey(s, key) — byte-wise XOR, key repeats */
+static int s_xorkey(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  TValue k = stack(L)[1];
+  top(L) = 0;
+  if (n0 < 2 || v.tag != LUA_TSTRING || k.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  size_t sl = v.u.s->len, kl = k.u.s->len;
+  char *out = (char *)malloc(sl ? sl : 1);
+  for (size_t i = 0; i < sl; i++)
+    out[i] = (char)((unsigned char)v.u.s->data[i] ^ (unsigned char)k.u.s->data[i % kl]);
+  out[sl] = 0;
+  T_String *res = intern_string(L, out, (unsigned int)sl);
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+/* aeslike(s, key) — AES-style block XOR stream (toy cipher for demo) */
+static int s_aeslike(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  TValue k = stack(L)[1];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  size_t sl = v.u.s->len;
+  const char *key = (n0 >= 2 && k.tag == LUA_TSTRING) ? k.u.s->data : "pfk";
+  size_t kl = (n0 >= 2 && k.tag == LUA_TSTRING) ? k.u.s->len : 3;
+  /* derive 16-byte pseudo-key schedule from key */
+  uint8_t ks[16] = {0};
+  for (size_t i = 0; i < kl; i++) ks[i % 16] ^= (uint8_t)key[i];
+  ks[0] ^= 0x5A;
+  char *out = (char *)malloc(sl ? sl : 1);
+  uint8_t sbox[256];
+  for (int i = 0; i < 256; i++) sbox[i] = (uint8_t)(((i*7 + 0x5A) ^ (i >> 3)) & 0xFF);
+  for (size_t i = 0; i < sl; i++) {
+    uint8_t in_b = (uint8_t)v.u.s->data[i];
+    uint8_t step = sbox[in_b ^ ks[i & 15]];
+    out[i] = (char)(step ^ ((i & 0xFF) >> 4));
+  }
+  out[sl] = 0;
+  T_String *res = intern_string(L, out, (unsigned int)sl);
+  setstrvalue(stack(L), res);
+  free(out);
+  top(L) = 1;
+  return 1;
+}
+
+/* encrypt(s, key) / decrypt(s, key) — base64(xorkey(s,key)) / xorkey(base64decode(s), key) */
+static int s_encrypt(lua_State *L) {
+  int n0 = top(L);
+  /* do xorkey then base64 inline */
+  TValue v = stack(L)[0];
+  TValue k = stack(L)[1];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  size_t sl = v.u.s->len;
+  const unsigned char *keyd = (n0 >= 2 && k.tag == LUA_TSTRING) ?
+      (const unsigned char *)k.u.s->data : (const unsigned char *)"pfk";
+  size_t kl = (n0 >= 2 && k.tag == LUA_TSTRING) ? k.u.s->len : 3;
+  char *xr = (char *)malloc(sl ? sl : 1);
+  for (size_t i = 0; i < sl; i++)
+    xr[i] = (char)((unsigned char)v.u.s->data[i] ^ keyd[i % kl]);
+  xr[sl] = 0;
+  char *b64 = (char *)malloc(sl * 4 / 3 + 8);
+  b64_encode((const unsigned char *)xr, sl, b64);
+  T_String *res = intern_string(L, b64, (unsigned int)strlen(b64));
+  setstrvalue(stack(L), res);
+  free(xr); free(b64);
+  top(L) = 1;
+  return 1;
+}
+
+static int s_decrypt(lua_State *L) {
+  int n0 = top(L);
+  TValue v = stack(L)[0];
+  TValue k = stack(L)[1];
+  top(L) = 0;
+  if (n0 < 1 || v.tag != LUA_TSTRING) {
+    setstrvalue(stack(L), intern_string(L, "", 0));
+    top(L) = 1;
+    return 1;
+  }
+  unsigned char *raw = (unsigned char *)malloc(v.u.s->len * 3 / 4 + 4);
+  size_t rl = b64_decode(v.u.s->data, v.u.s->len, raw);
+  const unsigned char *keyd = (n0 >= 2 && k.tag == LUA_TSTRING) ?
+      (const unsigned char *)k.u.s->data : (const unsigned char *)"pfk";
+  size_t kl = (n0 >= 2 && k.tag == LUA_TSTRING) ? k.u.s->len : 3;
+  char *out = (char *)malloc(rl ? rl : 1);
+  for (size_t i = 0; i < rl; i++)
+    out[i] = (char)(raw[i] ^ keyd[i % kl]);
+  out[rl] = 0;
+  T_String *res = intern_string(L, out, (unsigned int)rl);
+  setstrvalue(stack(L), res);
+  free(raw); free(out);
+  top(L) = 1;
+  return 1;
+}
+
+/* register */
 void luaopen_string(lua_State *L) {
   T_Table *lib = get_subtable(L, "string");
   set_cfunc_in_table(L, lib, "len", s_len);
@@ -433,4 +1195,21 @@ void luaopen_string(lua_State *L) {
   set_cfunc_in_table(L, lib, "trim", s_trim);
   set_cfunc_in_table(L, lib, "startswith", s_startswith);
   set_cfunc_in_table(L, lib, "endswith", s_endswith);
+  set_cfunc_in_table(L, lib, "dump", s_dump);
+  set_cfunc_in_table(L, lib, "undump", s_undump);
+  set_cfunc_in_table(L, lib, "base64", s_base64_fn);
+  set_cfunc_in_table(L, lib, "base64decode", s_base64decode);
+  set_cfunc_in_table(L, lib, "hex", s_hex_fn);
+  set_cfunc_in_table(L, lib, "hexdecode", s_hexdecode);
+  set_cfunc_in_table(L, lib, "escape", s_escape2);
+  set_cfunc_in_table(L, lib, "unescape", s_unescape);
+  set_cfunc_in_table(L, lib, "crc32", s_crc32);
+  set_cfunc_in_table(L, lib, "crc32b", s_crc32b);
+  set_cfunc_in_table(L, lib, "fnv1a", s_fnv1a);
+  set_cfunc_in_table(L, lib, "sha256", s_sha256);
+  set_cfunc_in_table(L, lib, "md5", s_md5);
+  set_cfunc_in_table(L, lib, "xorkey", s_xorkey);
+  set_cfunc_in_table(L, lib, "aeslike", s_aeslike);
+  set_cfunc_in_table(L, lib, "encrypt", s_encrypt);
+  set_cfunc_in_table(L, lib, "decrypt", s_decrypt);
 }

@@ -1,0 +1,65 @@
+-- strdump / crypto / encoding tests
+local fails = 0
+local function check(name, got, want)
+  if got == want then
+    print("ok   " .. name)
+  else
+    print("FAIL " .. name .. " got=" .. tostring(got) .. " want=" .. tostring(want))
+    fails = fails + 1
+  end
+end
+
+-- base64 round-trip
+check("b64 abc", string.base64("abc"), "YWJj")
+check("b64decode", string.base64decode("YWJj"), "abc")
+check("b64 empty", string.base64(""), "")
+
+-- hex round-trip
+check("hex abc", string.hex("abc"), "616263")
+check("hexdecode", string.hexdecode("616263"), "abc")
+
+-- dump / undump
+check("dump hex", string.dump("abc", "hex"), "616263")
+check("undump hex", string.undump("616263", "hex"), "abc")
+
+-- sha256 known vectors
+check("sha256 abc", string.sha256("abc"),
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+check("sha256 empty", string.sha256(""),
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+check("sha256 hello", string.sha256("hello"),
+      "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+
+-- md5 known vectors
+check("md5 abc", string.md5("abc"), "900150983cd24fb0d6963f7d28e17f72")
+check("md5 empty", string.md5(""), "d41d8cd98f00b204e9800998ecf8427e")
+check("md5 hello", string.md5("hello"), "5d41402abc4b2a76b9719d911017c592")
+
+-- crc32
+check("crc32 123456789", string.crc32("123456789"), 3421780262.0)
+check("crc32 empty", string.crc32(""), 0.0)
+
+-- encrypt / decrypt round-trip
+local enc = string.encrypt("secret message", "key")
+check("encrypt non-empty", #enc > 0, true)
+check("decrypt round-trip", string.decrypt(enc, "key"), "secret message")
+
+-- xorkey
+check("xorkey self len", #string.xorkey("abc", "abc"), 3)
+check("xorkey self byte0", string.byte(string.xorkey("abc", "abc"), 1), 0)
+check("xorkey round-trip", string.xorkey(string.xorkey("hello", "k"), "k"), "hello")
+
+-- escape / unescape
+check("escape tab", string.escape("a\tb"), "a\\tb")
+check("unescape tab", string.unescape("a\\tb"), "a\tb")
+
+-- fnv1a deterministic
+check("fnv1a deterministic", string.fnv1a("pfk") == string.fnv1a("pfk"), true)
+
+-- aeslike determinism
+local a1 = string.aeslike("data", "k1")
+local a2 = string.aeslike("data", "k1")
+check("aeslike deterministic", a1 == a2, true)
+check("aeslike not plaintext", a1 ~= "data", true)
+
+if fails == 0 then print("ALL STRDUMP OK") else print(fails .. " FAILURES") end
