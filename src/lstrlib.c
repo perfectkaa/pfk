@@ -1180,8 +1180,11 @@ static int s_decrypt(lua_State *L) {
 
 /* ---- custom-hash stream cipher: Encrypt / Decrypt / EncryptFile /
  *      DecryptFile / LoadEncrypt (global + crypto.* table) ----
- * Payload (raw bytes, base64-encoded on the wire):
- *   "PFK1" | nonce[8] | tag[8] | ciphertext
+ * Wire format v3 (current Encrypt output, plain text):
+ *   "[PFK]" followed by one "[xHH]" token per raw byte, e.g.
+ *   [PFK][x89][x50][x46][x4B][x32]...
+ * Raw payload underneath:
+ *   "\x89PFK2" | nonce[8] | tag[8] | ciphertext
  *   nonce          = SHA256(key || 0x00 || plaintext)[0..8]  (deterministic)
  *   stream block i = SHA256(key || nonce || LE32(i))         (custom hash keystream)
  *   tag            = SHA256(key || 0x01 || nonce || ciphertext)[0..8]
@@ -1192,9 +1195,75 @@ static int s_decrypt(lua_State *L) {
 #define PFK_CIPHER_HDR 21
 #define PFK_LEGACY_MAGIC "PFK1"
 #define PFK_LEGACY_HDR 20
+/* v3 text wire format: "[PFK]" followed by one "[xHH]" token per byte.
+ * HH is uppercase two-digit hex; first byte is always the 0x89 magic. */
+#define PFK_TEXT_MAGIC "[PFK]"
+#define PFK_TEXT_MAGIC_LEN 5
 
 static int pfk_is_ws(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* Parse two hex digits from a 0-terminated string. Returns 0..255, or -1. */
+static int hex2_digit(const char *s) {
+  int d;
+  if (*s >= '0' && *s <= '9') d = *s - '0';
+  else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+  else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+  else return -1;
+  s++;
+  int d2;
+  if (*s >= '0' && *s <= '9') d2 = *s - '0';
+  else if (*s >= 'a' && *s <= 'f') d2 = *s - 'a' + 10;
+  else if (*s >= 'A' && *s <= 'F') d2 = *s - 'A' + 10;
+  else return -1;
+  return d * 16 + d2;
+}
+
+/* Encode raw bytes as "[PFK][xHH][xHH]..." text. Malloc'd, or NULL. */
+static char *cipher_encode_text(const unsigned char *raw, size_t rlen) {
+  char *out = (char *)malloc(rlen * 6 + PFK_TEXT_MAGIC_LEN + 1);
+  if (!out) return NULL;
+  char *p = out;
+  p += sprintf(p, PFK_TEXT_MAGIC);
+  for (size_t i = 0; i < rlen; i++)
+    p += sprintf(p, "[x%02X]", raw[i]);
+  *p = 0;
+  return out;
+}
+
+/* Parse a whitespace-tolerant "[PFK][xHH]..." text back to raw bytes.
+ * Malloc'd, or NULL. outlen = number of bytes decoded (0 on failure). */
+static unsigned char *cipher_decode_text(const char *text, size_t tlen,
+                                         size_t *outlen) {
+  *outlen = 0;
+  char *clean = (char *)malloc(tlen + 1);
+  if (!clean) return NULL;
+  size_t slen = 0;
+  for (size_t i = 0; i < tlen; i++)
+    if (!pfk_is_ws(text[i])) clean[slen++] = text[i];
+  clean[slen] = 0;
+  if (slen < PFK_TEXT_MAGIC_LEN ||
+      memcmp(clean, PFK_TEXT_MAGIC, PFK_TEXT_MAGIC_LEN) != 0) {
+    free(clean);
+    return NULL;
+  }
+  size_t cap = (slen - PFK_TEXT_MAGIC_LEN) / 5 + 1;
+  unsigned char *raw = (unsigned char *)malloc(cap ? cap : 1);
+  if (!raw) { free(clean); return NULL; }
+  const char *q = clean + PFK_TEXT_MAGIC_LEN;
+  size_t rlen = 0;
+  while (*q != 0) {
+    /* Expect "[x" two-hex-digits "]" */
+    if (q[0] != '[' || q[1] != 'x') { free(raw); free(clean); return NULL; }
+    int d = hex2_digit(q + 2);
+    if (d < 0 || q[4] != ']') { free(raw); free(clean); return NULL; }
+    raw[rlen++] = (unsigned char)d;
+    q += 5;
+  }
+  free(clean);
+  *outlen = rlen;
+  return raw;
 }
 
 static void cipher_nonce(const unsigned char *key, size_t klen,
@@ -1307,9 +1376,15 @@ static unsigned char *cipher_b64_decode(const char *text, size_t tlen,
 static int cipher_text_has_magic(const char *text, size_t tlen) {
   if (tlen>=PFK_CIPHER_HDR && !memcmp(text,PFK_CIPHER_MAGIC,5)) return 1;
   size_t rlen = 0;
-  unsigned char *raw = cipher_b64_decode(text, tlen, &rlen);
-  int ok = (rlen >= PFK_CIPHER_HDR && memcmp(raw, PFK_LEGACY_MAGIC, 4) == 0);
-  free(raw);
+  unsigned char *raw = cipher_decode_text(text, tlen, &rlen);
+  if (raw) {
+    int ok = (rlen >= PFK_CIPHER_HDR && !memcmp(raw, PFK_CIPHER_MAGIC, 5));
+    free(raw);
+    if (ok) return 1;
+  }
+  unsigned char *b64 = cipher_b64_decode(text, tlen, &rlen);
+  int ok = (rlen >= PFK_CIPHER_HDR && memcmp(b64, PFK_LEGACY_MAGIC, 4) == 0);
+  free(b64);
   return ok;
 }
 
@@ -1319,9 +1394,15 @@ static unsigned char *cipher_decrypt_text(const unsigned char *key, size_t klen,
   if (tlen>=PFK_CIPHER_HDR && !memcmp(text,PFK_CIPHER_MAGIC,5))
     return cipher_decrypt_buf(key,klen,(const unsigned char*)text,tlen,outlen);
   size_t rlen = 0;
-  unsigned char *raw = cipher_b64_decode(text, tlen, &rlen);
-  unsigned char *plain = cipher_decrypt_buf(key, klen, raw, rlen, outlen);
-  free(raw);
+  unsigned char *raw = cipher_decode_text(text, tlen, &rlen);
+  if (raw) {
+    unsigned char *plain = cipher_decrypt_buf(key, klen, raw, rlen, outlen);
+    free(raw);
+    return plain;
+  }
+  unsigned char *b64 = cipher_b64_decode(text, tlen, &rlen);
+  unsigned char *plain = cipher_decrypt_buf(key, klen, b64, rlen, outlen);
+  free(b64);
   return plain;
 }
 
@@ -1367,7 +1448,7 @@ static void cipher_get_key(TValue *arg1, int n0,
   }
 }
 
-/* Encrypt(str [, key]) -> raw binary v2 ciphertext | nil,msg */
+/* Encrypt(str [, key]) -> "[PFK][xHH]..." text ciphertext | nil,msg */
 static int c_encrypt_fn(lua_State *L) {
   int n0 = top(L);
   TValue a0, a1;
@@ -1384,8 +1465,11 @@ static int c_encrypt_fn(lua_State *L) {
   size_t rawlen = 0;
   unsigned char *raw = cipher_encrypt_buf(
       keyd, keylen, (const unsigned char *)a0.u.s->data, a0.u.s->len, &rawlen);
-  int r = cipher_push_str(L, (const char *)raw, rawlen);
+  char *text = cipher_encode_text(raw, rawlen);
   free(raw);
+  if (!text) return cipher_push_nil_err(L, "Encrypt: out of memory");
+  int r = cipher_push_str(L, text, strlen(text));
+  free(text);
   return r;
 }
 
@@ -1413,7 +1497,7 @@ static int c_decrypt_fn(lua_State *L) {
   return r;
 }
 
-/* EncryptFile(path [, key]) -> raw binary v2 ciphertext of file | nil,msg */
+/* EncryptFile(path [, key]) -> "[PFK][xHH]..." text ciphertext of file | nil,msg */
 static int c_encrypt_file_fn(lua_State *L) {
   int n0 = top(L);
   TValue a0, a1;
@@ -1437,8 +1521,11 @@ static int c_encrypt_file_fn(lua_State *L) {
   size_t rawlen = 0;
   unsigned char *raw = cipher_encrypt_buf(keyd, keylen, data, flen, &rawlen);
   free(data);
-  int r = cipher_push_str(L, (const char *)raw, rawlen);
+  char *text = cipher_encode_text(raw, rawlen);
   free(raw);
+  if (!text) return cipher_push_nil_err(L, "EncryptFile: out of memory");
+  int r = cipher_push_str(L, text, strlen(text));
+  free(text);
   return r;
 }
 

@@ -38,8 +38,17 @@ check("binary byte4", binback ~= nil and string.byte(binback, 4), 255)
 -- crypto table aliases behave the same
 check("alias", crypto.encrypt == nil or "ok", "ok")
 
--- tampering: flip one char of the base64 payload -> must fail cleanly
-local raw = c:sub(1, #c - 1) .. (c:sub(#c) == "A" and "B" or "A")
+-- wire format v3: output must be "[PFK][x89]..." plain text, not binary
+check("v3 prefix", c:sub(1, 10), "[PFK][x89]")
+check("v3 starts", c:sub(1, 5), "[PFK]")
+check("v3 second token", c:sub(6, 10), "[x89]")
+-- one token per raw byte: rawlen = 21 (hdr) + 11 (payload) = 32
+check("v3 length", #c, 5 + 32 * 5)
+-- every char of the output is printable ASCII
+check("v3 is text", c:find("%c"), nil)
+
+-- tampering: flip one hex digit of the v3 payload -> must fail cleanly
+local raw = c:sub(1, #c - 3) .. (c:sub(#c - 2) == "F" and "0" or "F") .. "]"
 local bad, err = LoadEncrypt(raw)
 check("tamper -> nil", bad, nil)
 check("tamper err msg", err ~= nil, true)

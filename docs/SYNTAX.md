@@ -257,7 +257,11 @@ Method-style works too: `s:upper()`, `("x"):rep(3)`.
 ### `crypto` + top-level `Encrypt` / `EncryptFile` / `LoadEncrypt`
 
 Custom-hash stream cipher built on the built-in SHA-256 (no external deps).
-Wire format v2 (raw binary, not base64): `PFK1 | nonce[8] | tag[8] | ciphertext`, where
+Wire format v3 (plain text): `[PFK][xHH][xHH]...` — the literal `[PFK]` prefix
+followed by one `[xHH]` token per byte of the raw payload. The raw payload is
+`\x89PFK2 | nonce[8] | tag[8] | ciphertext`, so ciphertext always starts with
+`[PFK][x89][x50][x46][x4B][x32]...`. Decoders still accept the older wire
+formats (raw v2 binary and base64 v1 `PFK1`), where
 `nonce = SHA256(key ‖ 0x00 ‖ plaintext)[0..8]`, the key stream is
 `SHA256(key ‖ nonce ‖ LE32(i))` blocks, and the 8-byte integrity
 `tag = SHA256(key ‖ 0x01 ‖ nonce ‖ ciphertext)[0..8]`.
@@ -268,16 +272,16 @@ return value), never garbage plaintext. It is an obfuscation helper,
 
 | Function | Notes / example |
 |----------|-----------------|
-| `Encrypt(str, [key])` | global; key defaults to `"pfk"`; returns raw binary v2 ciphertext |
+| `Encrypt(str, [key])` | global; key defaults to `"pfk"`; returns `[PFK][xHH]...` text ciphertext |
 | `Decrypt(str, [key])` | global; inverse of `Encrypt`; `nil, msg` on bad key/data |
-| `EncryptFile(path, [key])` | global; encrypts a whole file -> raw binary v2 ciphertext |
+| `EncryptFile(path, [key])` | global; encrypts a whole file -> `[PFK][xHH]...` text ciphertext |
 | `DecryptFile(path, [key])` | global; decrypts a file written with `EncryptFile` |
 | `LoadEncrypt(strOrPath, [key])` | global; decrypts a ciphertext **string**, or treats the arg as a **path** to a ciphertext file (auto-detected) |
 | `crypto.encrypt` / `crypto.decrypt` / `crypto.encryptfile` / `crypto.decryptfile` / `crypto.loadencrypt` | same functions, table form |
 
 ```
 local secret = "s3cr3t"
-local ct = Encrypt(secret)          -- raw binary, not printable
+local ct = Encrypt(secret)          -- "[PFK][x89][x50]..." text
 io.write(ct)                        -- save it anywhere
 local back, err = LoadEncrypt(ct)   -- decrypt a string
 assert(back == secret)
@@ -287,7 +291,7 @@ print(LoadEncrypt(big))             -- back to plaintext
 ```
 
 `LoadEncrypt("file.enc")` works on files containing `EncryptFile`/`Encrypt`
-output; it is whitespace-tolerant (base64 + newlines OK).
+output; it is whitespace-tolerant (newlines between tokens OK).
 
 ### `table`
 
