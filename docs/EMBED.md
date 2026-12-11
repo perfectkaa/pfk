@@ -11,6 +11,18 @@ Public header: `include/lua.h`.
 cc -Iinclude myapp.c -o myapp <link PFK objects> -lm
 ```
 
+## Contents
+
+- [Minimal example](#minimal-example)
+- [Creating a state](#creating-a-state)
+- [Running code](#running-code)
+- [Registering a C function](#registering-a-c-function)
+- [Calling a PFK function from C](#calling-a-pfk-function-from-c)
+- [Inspecting values](#inspecting-values)
+- [Channels / goroutines](#channels--goroutines)
+- [Web server module](#web-server-module)
+- [Performance tips](#performance-tips)
+
 ## Minimal example
 
 ```c

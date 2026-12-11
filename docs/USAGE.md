@@ -1,5 +1,28 @@
 # PFK CLI & Build Guide
 
+Everything you need to **build, run, test, and tune** PFK. New to the
+language? Start with the [README](../README.md) and
+[`docs/SYNTAX.md`](SYNTAX.md).
+
+## In 30 seconds
+
+```sh
+make                     # build ./pfk
+make test                # fast suite (no subprocesses, safe anywhere)
+./pfk myscript.pfk
+./pfk -e 'print(2 ^ 10)'
+```
+
+## Contents
+
+- [Build](#build)
+- [CLI](#cli)
+- [Tests](#tests) · [test-slow](#tests)
+- [Bytecode files](#bytecode-files)
+- [Known limitations](#known-limitations)
+- [Heat / performance knobs](#heat--performance-knobs)
+- [Trace / debug flags](#trace--debug-flags)
+
 ## Build
 
 ```sh
@@ -10,7 +33,7 @@ make phone      # smallest build: -Os (Termux-friendly)
 make slim       # excludes web + ai modules for a lean binary
 make fast       # -Ofast -flto -march=native (desktop; use sparingly)
 make clean
-make test       # runs every asserted test in tests/test_*.pfk
+make test       # fast suite; make test-slow for the heavier ones
 ```
 
 Flags default to `-O2 -Wall -Wextra -std=c11`. Override with:
@@ -26,13 +49,14 @@ make CFLAGS="-O3" CC=gcc
 ## CLI
 
 ```
-Usage: pfk [options] [file [args ...]]
+Usage: pfk [options] [script.pfk | script.pfkc ...]
 
 Options:
-  -e "code"      evaluate a PFK snippet
-  -             read script from stdin
-  -v, --version  print version and exit
-  -h, --help     show help
+  -e code            run an inline snippet
+  -                  read a script from stdin
+  -c file [-o out]   compile file to bytecode (default out: file.pfkc)
+  -v, --version      print version and exit
+  -h, --help         show help
 ```
 
 Examples:
@@ -41,6 +65,8 @@ Examples:
 ./pfk tests/test.pfk
 ./pfk -e 'print(2^10)'
 echo 'print(1+2)' | ./pfk -
+./pfk -c script.pfk            # -> script.pfkc (alias: --compile)
+./pfk script.pfkc
 ./pfk --version
 ```
 
@@ -85,12 +111,30 @@ The asserted test suite:
 | `tests/test_methods.pfk` | `function a.b()`, `obj:m()`, string methods |
 | `tests/test_require.pfk` | require/package.loaded/cycles, dofile, load (uses `tests/mods/`) |
 | `tests/test_bytecode.pfk` | `pfk -c` bytecode compile, dofile/load of `.pfkc`, corrupt-file rejection |
+| `tests/test_closures.pfk` | closures/upvalues, nested functions, capture-by-local |
+| `tests/test_loops.pfk` | while / for / repeat loop behaviour |
+| `tests/test_regress.pfk` | regression cases for past bugs |
+| `tests/test_newbuiltins.pfk` | new stdlib: string.reverse/trim/…, table.pack/has/clear, math.deg/rad/clamp |
+| `tests/test_syntax2.pfk` | lambda `fn(x)=>expr`, `:=` short assign, `elif` |
+| `tests/test_more_builtins.pfk` | assert-based verification of every new builtin and alias |
 
 Run any test on its own, no `make test` needed:
 `./pfk tests/test_pcall.pfk </dev/null` (prints `ALL ... OK` and exits 0 when every check passes).
 
 Ad-hoc probes live under `tests/_*.pfk` (git-ignored) and are not part
 of `make test`.
+
+### Heavier tests (`make test-slow`)
+
+`make test` deliberately skips anything slow, blocking, or subprocess-y.
+Opt into the full suite when you can tolerate a few bounded seconds:
+
+```sh
+make test-slow   # test_go, test_universal, test_ai, test_web, test_fast, test_execute
+```
+
+Each file is wrapped in `timeout 60`, so a hang becomes a failure, not a
+stuck terminal.
 
 ## Known limitations
 

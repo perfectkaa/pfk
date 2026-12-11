@@ -15,7 +15,8 @@ include/lprefix.h    build-time version / compat macros
 src/lstate.c         state lifecycle, allocator, string interning
 src/ltable.c         table get/set/len (array part + open-addressing hash)
 src/llex.c           lexer (single-pass, no token buffer)
-src/lcompile.c       recursive-descent parser + bytecode generator
+src/lcompile.c       recursive-descent parser + bytecode generator + constant folding
+src/ldump.c          bytecode dump/undump (.pfkc): versioned header, bounds-checked loader
 src/lvm.c            bytecode VM + shared M:N goroutine worker pool
 src/lapi.c           public lua_* / pfk_* API implementation
 src/lbaselib.c       base lib: print, pcall, pairs, type, tostring, ...
@@ -45,6 +46,16 @@ the VM (`signext_sbx` / `signext_sc` in `lvm.c`). The compiler clamps
 targets to the representable range; out-of-range branches degrade to a
 forward jump to 0.
 
+## Compiler notes
+
+- Constant folding: literal arithmetic chains (`2 * 3 + 4`, unary `-5`) are
+  evaluated at compile time when both operands are immediates in the right
+  registers. Division/modulo by zero and inf/NaN results are left unfolded
+  so runtime semantics are preserved. Covered by tests/kfold.pfk.
+
+- .pfkc format (src/ldump.c): `\x1bPFK` magic + format version + int/double/instruction
+  sizes + endianness probes. The loader rejects truncated, corrupt, or
+  host-mismatched files with a clean error.
 ## Register model
 
 The top-level chunk runs with `reg_base = PFK_CSTAGE` (= 64, see

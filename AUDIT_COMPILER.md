@@ -1,3 +1,6 @@
+> **Status:** point-in-time audit snapshot — most findings have since been
+> fixed. Read as history of the audit, not as the current code state.
+
 # Audit — src/lcompile.c, src/llex.c, include/llex.h
 
 Read-only code audit (no source files modified). Line numbers are from the

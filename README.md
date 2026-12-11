@@ -1,276 +1,232 @@
 # PFK — Fast, Embeddable Scripting Language
 
-**PFK** is a small, fast, embeddable scripting language written in
-clean C11, with Lua-5.4-flavoured semantics. It compiles source to
-bytecode and runs it on a compact stack/register VM. The project ships
-with a CLI, standard libraries, coroutines, Go-style
-goroutine/channel sugar, a web-server module, and AI/numeric
-primitives — designed to run from a desktop down to a phone (Termux)
-without thermal throttling.
+**PFK** is a small, fast scripting language with Lua-5.4-flavoured semantics,
+written in clean C11. Source compiles to bytecode that runs on a compact
+stack/register VM. It runs from a desktop down to a phone (Termux) without
+thermal throttling — a program that never spawns a goroutine creates **zero**
+OS threads.
 
-## Vision (long-term)
+If you only remember one thing:
 
-PFK aims to be **one small binary that is many tools**:
+```pfk
+fn fib(n) if n < 2 then return n end; return fib(n-1) + fib(n-2) end
+print(fib(25))            -- 75025
+```
 
-- A **scripting language** you can embed in any C program through a
-  stable, familiar `lua_*` API plus a thin `pfk_*` convenience layer.
-- A **universal-syntax host**: the same binary accepts Lua syntax and
-  optional "universal" aliases (`let`, `fn`, `match`, Python-style
-  `if:`/`while:` colons) so developers from other languages can
-  pick up scripts quickly.
-- A **concurrency runtime**: Go-style `goroutine`/`chan` sugar on top
-  of a phone-heat-safe M:N worker pool (lazy, single worker by
-  default, idle sleep, capped at 8 threads).
-- A **web + AI host**: an inline-callback HTTP server module and a
-  tensor/tiny-ML kernel module built on the same VM, so a single
-  binary can serve HTTP and run numeric/ML workloads.
+---
 
-Everything is opt-in and layered: the stable core stays small and
-portable; the extras (web, ai, concurrency) only add heat/memory when
-you use them.
+## Start here
 
-## Goals
+| I want to… | Read |
+|------------|------|
+| **Write PFK today** | → [5-minute quick start](#5-minute-quick-start) |
+| Look up **syntax / operators / aliases** | [`docs/SYNTAX.md`](docs/SYNTAX.md) |
+| **Build, run, test** — CLI, make targets, env knobs | [`docs/USAGE.md`](docs/USAGE.md) |
+| **Embed PFK in my C program** | [`docs/EMBED.md`](docs/EMBED.md) |
+| Understand **how it works** (contributors) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 
-- **Small & fast** — single binary, C11, `-O2`, bytecode VM
-- **Easy to embed** — one public header (`include/lua.h`), stable
-  `lua_*` API plus `pfk_*` helpers
-- **Portable & phone-friendly** — parallel build target that works on
-  Termux; `make phone` for the smallest single-worker build
-- **Thread-safe-by-default** — goroutines share a capped, idle-aware
-  worker pool; no per-request/per-goroutine threads
+## 5-minute quick start
+
+```sh
+# 1. Build (parallel, a few seconds — even on a phone)
+make
+
+# 2. Run a file
+./pfk myscript.pfk
+
+# 3. Or evaluate inline
+./pfk -e 'print(2 ^ 10)'
+
+# 4. Run the test suite
+make test
+```
+
+A first PFK script:
+
+```pfk
+-- hello.pfk
+local name = "PFK"
+print("hello, " .. name)          -- string concatenation
+
+local squares = {}
+for i = 1, 5 do
+  table.insert(squares, i * i)      -- append; arrays are 1-based
+end
+print(table.concat(squares, ", "))   -- "1, 4, 9, 16, 25"
+
+local add = fn(a, b) => a + b   -- one-line lambda
+print(add(2, 3))
+```
+
+```sh
+$ ./pfk hello.pfk
+hello, PFK
+1, 4, 9, 16, 25
+5
+```
+
+Every language you know has an alias in PFK — mix them freely:
+
+```pfk
+let x = 40                  -- Rust / JS style local
+if x > 30:                  -- Python-style colon block
+  print("big")
+elif x > 10:                -- C / Python elif
+  print("medium")
+end
+match 2 {                   -- Rust-style dispatch
+  1 => print("one"),
+  2 => print("two"),
+  _ => print("else")
+}
+```
+
+## What PFK is
+
+- **Small & fast** — one C11 binary, `-O2`, bytecode VM; no runtime deps
+- **Easy to embed** — one public header (`include/lua.h`), stable `lua_*` API
+  plus a thin `pfk_*` convenience layer
+- **Portable & phone-friendly** — parallel build target that works on Termux;
+  `make phone` for the smallest single-worker build
+- **Concurrency when you want it** — Go-style `goroutine` / `chan` sugar on an
+  M:N pool that is *lazy* (0 threads if you never call `go`) and idle-aware
+
+The optional extras — web server, AI/numeric primitives, goroutines — are
+layered on top and only add heat or memory **when you use them**. The stable
+core stays small.
 
 ## Status
 
-PFK 2.0 is an experimental but self-contained compiler.
+PFK 1.0 is an experimental but self-contained compiler. The core is stable;
+the extras are opt-in.
 
-**Stable core (reliable today):**
-- expression evaluation: arithmetic, comparison, logical, string
-  concatenation, `print`, global/local assignment
-- `if` / `while` / `for` / `repeat` control flow
-- functions, tables, and the standard library
-- coroutines, and the Go-style `goroutine`/`chan` sugar
-- universal-syntax aliases: `let`, `fn`, `match`, Python-style
-  `if:` / `while:` colons, `fn(x) => expr` lambdas, `:=` short
-  local assign, `elif` alias
-- a web-server module (`web.listen` / `web.stop` / `web.serve`) that
-  binds a loopback port and serves HTTP without extra threads
-- AI/dev-tool and fast-numeric primitives (`ai.tensor`, `ai.matmul`,
-  `ai.softmax`, ...) on the same VM
+**Stable core (covered by `make test`):**
+- Expressions: arithmetic, comparison, logical, `..` concat, `#` string length
+- Control flow: `if` / `while` / numeric `for` / generic `for` / `repeat`
+- Real functions: own prototype, parameters, recursion, multi-return, true
+  closures/upvalues, methods (`obj:m()`, string methods)
+- Tables: array + hash parts, `pairs` / `ipairs`, `next`
+- Errors: catchable `pcall` / `xpcall` / `error` / `assert`; uncaught errors
+  exit with status 1
+- Modules: `require` with caching + loop detection, `dofile`, `load`
+- Bytecode: compile to `.pfkc` with `pfk -c`, run it back, corrupt files
+  rejected cleanly
+- Standard libraries: `string`, `table`, `math`, `os`, `io`, `utf8`,
+  `coroutine`, `coro`, `debug`, `package`
+- Concurrency: `coro` channels + `goroutine` sugar on a shared M:N pool
+- Optional modules: `web` (loopback HTTP, inline callbacks, no per-request
+  threads) and `ai` (tensor / tiny-ML primitives)
 
-Functions are real now: every `function`/`fn` has its own prototype,
-parameters are bound, recursion (incl. mutual) works, `local a, b = f()`
-unpacks multiple returns, and nested functions capture locals as true
-upvalues (`tests/test_closures.pfk`). Goroutine access to the shared
-global table is safe (global shared-state lock); see `docs/USAGE.md` →
-*Known limitations*.
-
-Also working (each covered by a test file):
-
-- generic `for k, v in pairs(t)` / `ipairs(t)` / custom iterators, `next`
-- real error handling: `pcall`, `xpcall`, `error`, `assert`; runtime
-  errors ("attempt to index a nil value", "attempt to call a nil value",
-  stack overflow) can be caught, and uncaught ones exit with status 1
-- methods: `function obj:m()`, `obj:m()`, `function a.b.c()`, string
-  methods `s:upper()`, `("x"):rep(3)`
-- modules: `require` (with `package.path` / `PFK_PATH`, `package.loaded`
-  caching, loop detection), `dofile`, `load`
-- `//` floor division, string comparison `"a" < "b"`, Lua-correct
-  `string.format` / `sub` / `byte` / `rep`, `table.insert` / `remove` / `concat`
+**Known limits** (full list in [`docs/USAGE.md`](docs/USAGE.md)): no `...`
+varargs, no metatable `__index` enforcement yet, recursion depth-guarded at
+2500 frames, `string.find` is plain substring (no Lua patterns).
 
 ## Roadmap
 
 | Phase | Focus | Status |
 |-------|-------|--------|
 | 1 | Stable core: exprs, control flow, stdlib | ✅ done |
-| 2 | Phone-friendly build + concurrency (M:N pool, chan) | ✅ done |
+| 2 | Phone build + concurrency (M:N pool, chan) | ✅ done |
 | 3 | Universal syntax aliases + web/ai modules | ✅ done |
-| 4 | Real closure/upvalue table (local closures, nested fns) | ✅ done |
-| 5 | Goroutine thread-safety: safe shared-global access | ✅ done (shared-state lock) |
-| 6 | Bytecode persistence (`pfk -c`, `.pfkc`) ✅ / JIT experiments 🔬 | partial |
+| 4 | Real closures / upvalue table | ✅ done |
+| 5 | Goroutine thread-safety (shared-state lock) | ✅ done |
+| 6 | Bytecode persistence (`pfk -c`, `.pfkc`) | ✅ done |
+| 7 | JIT experiments, varargs, metatables | 🔬 in progress |
 
 ## Building
 
 ```sh
-make               # parallel -O2 build of ./pfk
-make test          # runs every test in tests/test_*.pfk
-make quick         # incremental rebuild (re-links only changed files)
-make phone         # smallest build: single worker + -Os
-make fast          # -Ofast -flto -march=native (desktop, optional)
-make slim          # excludes web + ai modules for a lean binary
+make            # parallel -O2 build of ./pfk
+make test       # fast suite (no subprocesses — safe on Termux)
+make test-slow  # adds go / web / ai / fast / os.execute tests (bounded)
+make quick      # incremental rebuild (re-links only changed files)
+make phone      # smallest build: -Os, single worker (Termux-friendly)
+make fast       # -Ofast -flto -march=native (desktop)
+make slim       # excludes web + ai modules for a lean binary
 make clean
 ```
 
-Requirements: a C11 compiler (`cc` / `gcc` / `clang`) and `libm`
+Requirements: a C11 compiler (`cc` / `gcc` / `clang`) + `libm`
 (+ `libpthread` for the concurrency/web modules).
 
-> The build defaults to `-j$(nproc)`, so a full build finishes in a
-> few seconds even on a phone. Never run the serial link by hand —
-> that was the original "stuck build" failure mode on Termux.
+The build always runs with `-j$(nproc)` — a full build finishes in seconds
+even on a phone. The original "stuck build" on Termux was a serial link of
+~20 objects; never run it by hand.
 
-## Using the CLI
+## CLI
+
+```
+Usage: pfk [options] [script.pfk | script.pfkc ...]
+
+  -e code              run an inline snippet
+  -                    read a script from stdin
+  -c file [-o out]     compile file to bytecode (default out: file.pfkc)
+  -v, --version        print version
+  -h, --help           this help
+```
 
 ```sh
-./pfk tests/test.pfk          # run a script file
-./pfk -e 'print(1+2)'         # evaluate a snippet
-./pfk -                       # read a script from stdin
-./pfk --version               # print version
-./pfk                        # interactive REPL (optional)
+./pfk tests/test.pfk                # run a script
+./pfk -e 'print(1 + 2)'             # snippet
+echo 'print(1+2)' | ./pfk -         # stdin
+./pfk -c script.pfk                 # -> script.pfkc, then ./pfk script.pfkc
+./pfk                               # interactive REPL
 ```
 
-The test suite is intentionally **file-based**: `make test` streams
-each script's output to stdout, so a one-shot (output-only) sandbox
-session can verify everything.
+## Standard library
 
-## Script Syntax (simplified)
+The full reference with examples is [`docs/SYNTAX.md` → Standard library](docs/SYNTAX.md).
 
-PFK keeps a Lua-like syntax plus optional "universal" aliases. Full
-reference and feature-status matrix: `docs/SYNTAX.md`.
-
-### Stable core (reliable today)
-
-```pfk
--- numbers, strings, booleans
-1, 3.14, "hello", 'hi', true, false, nil
-
--- arithmetic & comparison (chained)
-1 + 2 + 3, 4 * 5, 2 ^ 3, 10 % 3
-3 > 2, 3 >= 4, 3 == 3, 3 ~= 2
-
--- string concatenation
-"concat" .. " works"
-
--- print + global assignment
-print("hello")
-answer = 42
-print(answer)
-```
-
-### Universal aliases (optional, on top of the Lua core)
-
-```pfk
-let x = 1                 -- Rust/JS-style local
-fn add(a, b)              -- Rust-style function (global name; see limitation)
-  return a + b
-end
-match 2 {                 -- Rust-style dispatch
-  1 => print("one"),
-  2 => print("two")
-}
-goroutine(function()      -- Go-style concurrent unit
-  ...
-end)
-```
-
-### Standard libraries
-
-`string`, `table`, `math`, `os`, `io`, `coroutine`, `utf8`, `debug`,
-plus the PFK 2.0 additive modules `coro` (channels + `go`), `web`
-(HTTP), and `ai` (tensors/ML).  Extended stdlib: `string.reverse`,
-`string.trim`, `string.startswith`, `string.endswith`, `table.pack`,
-`table.has`, `table.clear`, `math.deg`, `math.rad`, `math.clamp`,
-`math.tau`, `utf8.char`, plus top-level aliases `abs`/`deg`/`rad`/
-`clamp`.  Table-field calls through them are accepted and threaded
-through the VM but not yet covered by asserted unit tests — treat as
-experimental.
+| Module | Highlights |
+|--------|-----------|
+| `string` | `len sub byte rep format find gsub upper lower` + new: `reverse trim startswith endswith` |
+| `table` | `insert remove concat unpack sort` + new: `pack has clear` |
+| `math` | `abs floor ceil sqrt exp log sin cos tan …` + new: `deg rad clamp` and constant `tau` |
+| `os` | `time clock date execute rename remove tmpname getenv` |
+| `io` | `open(path, mode)` honours `r/w/a` (+`+b`); `read(f, fmt)`, `write(f, ...)` |
+| `utf8` | `len codepoint` + new: `char` |
+| `coroutine` | `create resume yield status wrap` |
+| `coro` | PFK concurrency: `go fn`, `sleep`, `chan.new/send/recv/close` |
+| `web` | `listen stop serve` + `route` — loopback HTTP, inline callbacks |
+| `ai` | `tensor matmul softmax sigmoid relu cross_entropy` |
+| top-level | `abs` `deg` `rad` `clamp` aliases, `print` `type` `tostring` `tonumber` `pcall` `xpcall` `assert` `error` `require` `dofile` `load` `pairs` `ipairs` `next` `select` |
 
 ## Embedding in C
 
-See `docs/EMBED.md`. Quick example:
+See [`docs/EMBED.md`](docs/EMBED.md). The whole story in four lines:
 
 ```c
 #include "lua.h"
 
 int main(void) {
-  lua_State *L = pfkL_newstate();          /* state + all std libs */
-  pfk_call_string(L, "print(1 + 2)", 1);   /* compile + pcall snippet */
+  lua_State *L = pfkL_newstate();            /* state + all std libs */
+  pfk_call_string(L, "print(1 + 2)", 1);     /* compile + pcall snippet */
   pfk_close(L);
   return 0;
 }
 ```
 
-Register a C function:
+Register your own C function with `pfk_register_cfunction(L, "add", my_add);`
+— it becomes callable from scripts as a normal global.
 
-```c
-static int my_add(lua_State *L) {
-  double a = lua_tonumber(L, 1);
-  double b = lua_tonumber(L, 2);
-  lua_pushnumber(L, a + b);
-  return 1;
-}
-pfk_register_cfunction(L, "add", my_add);  /* binds a C fn into the state */
-```
+## Where to go next
 
-## Documentation
-
-| File | Audience |
-|------|----------|
-| `docs/SYNTAX.md` | PFK script reference + feature-status matrix |
-| `docs/USAGE.md` | CLI, build, tests, known limitations, heat knobs, trace flags |
-| `docs/EMBED.md` | C embedding guide (lua_* + pfk_* API) |
-| `docs/ARCHITECTURE.md` | internal design: modules, bytecode, register model, M:N pool |
-
-## File layout
-
-```
-Makefile
-README.md
-docs/
-  SYNTAX.md      # PFK script reference + status matrix
-  USAGE.md       # CLI, build, tests, limitations, heat/trace knobs
-  EMBED.md       # C embedding guide
-  ARCHITECTURE.md# internal design notes
-include/
-  lua.h          # public C API (PFK + legacy lua_ names)
-  lcore.h        # internal value/table/bytecode definitions
-  llex.h         # lexer token kinds + operator codes
-  lprefix.h      # build-time version / compat macros
-src/
-  lstate.c       # state, allocator, string interning
-  ltable.c       # table get/set/len
-  llex.c         # lexer
-  lcompile.c     # parser + bytecode generator
-  lvm.c          # bytecode VM + shared M:N goroutine pool
-  lapi.c         # public C API + PFK helpers
-  lbaselib.c     # base library (print, pairs, pcall, ...)
-  lstrlib.c      # string library
-  lmathlib.c     # math library
-  ltablib.c      # table library
-  loslib.c       # os library
-  lbiolib.c      # io library
-  lcorolib.c     # coroutines
-  lcoro2.c       # go / coro / chan (M:N pool + ring channels)
-  lutf8lib.c     # utf8
-  ldebuglib.c    # debug
-  lai.c          # AI / tensor / ML primitives
-  lweb.c         # web-server module
-  lmain.c        # CLI entry point
-tests/
-  test.pfk             # stable-core demonstration
-  test_powmod.pfk      # power + modulo
-  test_if.pfk          # if / elseif / else
-  test_math.pfk        # math stdlib
-  test_string.pfk      # string stdlib
-  test_logical.pfk     # and / or / not
-  test_locals.pfk      # local reassignment
-  test_calls.pfk       # function definitions + calls
-  test_go.pfk          # goroutine + channel smoke test
-  test_universal.pfk   # universal-syntax alias test
-  test_ai.pfk          # AI primitive smoke test
-  test_web.pfk         # web-server module test
-  test_fast.pfk        # fast-numeric tight-loop smoke test
-```
+- **Reference** → [`docs/SYNTAX.md`](docs/SYNTAX.md) · **Building & testing** →
+  [`docs/USAGE.md`](docs/USAGE.md) · **C embedding** → [`docs/EMBED.md`](docs/EMBED.md)
+- **Contributors** → [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **Performance work in progress** → [`OPTIMIZE.md`](OPTIMIZE.md)
 
 ## Speed notes
 
-- Bytecode VM with stack dispatch; no per-call allocation on hot paths
-- String interning via FNV-1a hash (length stored alongside the buffer)
-- Default `-O2` build; `make fast` unlocks `-Ofast -flto -march=native`
-- Channel worker pool is lazy and defaults to a single OS thread on
-  phones; `PFK_GO_POOL_SIZE` (cap `min(8, nproc)`) and
+- Bytecode VM; constant folding at compile time (literal `+ - * / % ^` chains
+  are evaluated ahead of time)
+- String interning via FNV-1a, length stored alongside the buffer (no hidden
+  `strlen` on hot paths)
+- Goroutine pool is lazy, defaults to **one** idle-sleeping OS worker on
+  phones; `PFK_GO_POOL_SIZE` (capped at `min(8, nproc)`) and
   `PFK_GO_IDLE_SLEEP` (default 10 ms) tune concurrency without extra heat
-- Web module uses inline callbacks (no per-request pthreads)
-- Table arrays grow by doubling; `strlen` is avoided on hot string
-  paths by storing string length alongside the buffer
+- Web module is inline-callback — no per-request pthreads
+- Default `-O2`; `make fast` unlocks `-Ofast -flto -march=native`
 
 ## License
 

@@ -1,26 +1,50 @@
-# PFK Script Syntax (Simplified Reference)
+# PFK Script Syntax — Reference
 
-PFK is a small, Lua-like scripting language with optional "universal"
-aliases (Rust `let`/`fn`/`match`, Go `goroutine`/`chan`, Python-style
-`if:`/`while:` colons) that layer on top of the Lua core. The syntax
-below is the *everyday* subset you actually use; each item is marked
-with its reliability so you know what is safe to rely on.
+Everyday syntax for PFK, marked with how reliable each piece is. If you want
+the *full* standard-library API with examples, jump to
+[Standard library](#standard-library).
 
-> ✅ = stable, safe to use today.
-> ⚠️ = accepted by the parser, still being hardened (may mis-evaluate).
+> **How to read the markers**
+> - ✅ stable, safe to use today
+> - ⚠️ accepted by the parser, still being hardened
+> - 🔬 experimental
+>
+> PFK is Lua-flavoured: if you know Lua 5.4, most of this will look familiar.
+> `#` is the **string-length operator**, not a comment — comments use `--`.
+
+---
+
+## Quick start
+
+```pfk
+-- hello.pfk
+local name = "PFK"
+print("hello, " .. name)
+
+local squares = {}
+for i = 1, 5 do
+  table.insert(squares, i * i)
+end
+print(table.concat(squares, ", "))    -- 1, 4, 9, 16, 25
+
+local add = fn(a, b) => a + b         -- one-line lambda
+print(add(2, 3))
+```
+
+Run it with `./pfk hello.pfk` (or `./pfk -e 'print(1+2)'` for one-liners).
+
+---
 
 ## Literals
 
 ```pfk
 nil                        -- no value
-true, false               -- booleans
-1, 3.14, 1e3             -- numbers (64-bit)
-"hello", 'hi'            -- strings (double or single quotes)
+true, false                -- booleans
+1, 3.14, 1e3              -- numbers (64-bit double)
+"hello", 'hi'             -- strings (double or single quotes)
 ```
 
-### String escape sequences ✅
-
-Inside string literals, these escapes are interpreted:
+### String escapes ✅
 
 | Escape | Meaning |
 |--------|---------|
@@ -32,35 +56,33 @@ Inside string literals, these escapes are interpreted:
 | `\\` | literal backslash |
 | `\"` `\'` | literal quote |
 
-```pfk
-print("a\tb")      -- a<TAB>b
-print("line1\nline2")
-print("say \"hi\"")  -- say "hi"
-```
-
-Unknown escapes keep the literal character after the backslash
-(e.g. `\z` → `z`), so they never crash the parser.
+Unknown escapes keep the character after the backslash (`\z` → `z`) and never
+crash the parser.
 
 ## Operators
 
 | Group | Operators | Status |
 |-------|-----------|--------|
-| Unary | `not`  `-`  `#` (length) | ✅ |
-| Power | `^` | ✅ |
-| Mult/div | `*`  `/`  `%` | ✅ |
+| Power | `^` | ✅ (constant-folded at compile time when both sides are literals) |
+| Unary | `-`  `not`  `#` (length) | ✅ |
+| Mult/div/mod | `*`  `/`  `%`  `//` (floor division) | ✅ |
 | Add/sub | `+`  `-` | ✅ |
 | Concat | `..` | ✅ |
-| Comparisons | `==`  `~=`  `<`  `<=`  `>`  `>=` | ✅ |
+| Comparisons | `==` `~=` (`!=` alias) `<` `<=` `>` `>=` | ✅ (strings compare lexicographically) |
 | Logical | `and`  `or`  `not` | ✅ |
+
+Chained operators work: `1 + 2 + 3`, `4 * 5 / 2 + 1`.
 
 ## Statements
 
 ```pfk
-x = 41                -- global assignment                    ✅
-local y = 5           -- local variable                        ✅
-y = 7                 -- reassign a local                       ✅
-print(x, "and", y)    -- print values (tab-separated)            ✅
+x = 41                  -- global assignment          ✅
+local y = 5             -- local variable              ✅
+y = 7                   -- reassign a local            ✅
+print(x, "and", y)      -- tab-separated output        ✅
 ```
+
+### Control flow
 
 ```pfk
 if cond then
@@ -69,61 +91,96 @@ elseif cond2 then
   ...
 else
   ...
-end                   -- if / elseif / else / end               ✅
+end                     -- ✅  (also: `elif` alias, Python-style `if cond:` form)
 
 while cond do
   ...
-end                   -- while loop (with break)               ✅
+  break                 -- ✅
+end
 
-for i = 1, 10 do
+for i = 1, 10 do        -- numeric for: start, stop, step (step may be negative) ✅
+  print(i)
+end
+
+for k, v in pairs(t) do -- generic for with pairs / ipairs / custom iterator ✅
+  print(k, v)
+end
+
+repeat
   ...
-end                   -- numeric for loop (pre-test, ± step)   ✅
+until cond              -- ✅
 ```
+
+### Functions
 
 ```pfk
 function f(a, b)
   return a + b
 end
-f(2, 3)               -- define + call a function                ✅
-local a, b = f(2, 3)    -- multi-value local                       ✅
-local function fact(n)  -- recursive local function (params bound) ✅
+f(2, 3)
+
+local a, b = f(2, 3)    -- multi-value local           ✅
+
+local function fact(n)   -- recursive local (params bound) ✅
   if n <= 1 then return 1 end
   return n * fact(n - 1)
 end
+
+-- lambdas (new sugar)
+local sq = fn(x) => x * x          -- =>  or ->  arrow
+local add2 = fn(a, b) -> a + b
+local greet = fn(name) => "hi " .. name
+greet("world")
+
+-- closures capture locals as upvalues ✅
+local function make_counter()
+  local n = 0
+  return fn() => n                -- read the upvalue
+end
 ```
+
+### Tables
 
 ```pfk
 local t = { 1, 2, 3, name = "v" }
-t[1]                  -- index a table                            ✅
-t.name                -- named field                                ✅
-math.abs(-5)          -- table-field call / chaining               ✅
-local r = math.pi     -- read a stdlib field into a local          ✅
+t[1]                  -- index                          ✅
+t.name                -- named field (dot or [] with string) ✅
+math.abs(-5)          -- table-field call / chaining      ✅
+local r = math.pi     -- read stdlib field into a local   ✅
+t["name"] = "x"      -- assignment                       ✅
+#t                    -- length (array part)              ✅
 ```
 
-> `#` is the **string-length** operator in PFK, not a comment.
-> Use `--` for line comments. `~=` is the not-equal operator
-> (`!=` is accepted as an alias).
-
-## Universal-syntax aliases (optional)
-
-These are sugar on top of the Lua core and can be mixed freely with
-it. They are accepted by the parser; reliability matches the feature
-they lower to.
-
-| Alias | Maps to | Notes |
-|-------|---------|-------|
-| `let x = ...` | `local x = ...` | Rust/JS-style local |
-| `fn name(args) ... end` | function declaration | Real closures: stores to a visible local if one exists, else a global |
-| `match expr { a => stmt, b => stmt }` | `if expr == a then ... end` chain | Rust-style equality dispatch |
-| `if cond:` / `while cond:` (colon form) | same as `if cond then` / `while cond do` | Python-style block openers, closed by `end` |
-| `fn(a, b) => expr` / `fn(a) -> expr` | `function(a,b) return expr end` | Lambda sugar: single-expression function, `=>` or `->` arrow |
-| `name := expr` | `local name = expr` | Short local assign (Rust/JS-style), statement start only |
-| `elif cond` | `elseif cond` | C/Python alias for `elseif` |
-| `goroutine(function() ... end)` | `coro.spawn(...)` + shared worker pool | Go-style; pool is a single OS thread on phones by default |
-| `coro.chan.new()` / `.send(c, v)` / `.recv(c)` / `.close(c)` | lcoro2 ring-queue channel API | Thread-safe when used with captured LOCALS (upvalues) |
+### Modules
 
 ```pfk
--- minimal universal-style program
+local m = require("mymod")   -- cached in package.loaded, cycle-safe ✅
+dofile("other.pfk")          -- runs a file in a new environment     ✅
+local fn, err = load(code)   -- compile a string (or .pfkc bytes)   ✅
+```
+
+---
+
+## Universal-syntax aliases
+
+Sugar on top of the Lua core — mix freely. Reliability matches the feature
+they lower to.
+
+| Alias | Maps to | Status |
+|-------|---------|--------|
+| `let x = ...` | `local x = ...` | ✅ Rust/JS-style local |
+| `name := expr` | `local name = expr` | ✅ short local assign (statement start only) |
+| `fn name(args) ... end` | function declaration | ✅ real closures (upvalues) |
+| `fn(a, b) => expr` / `fn(a) -> expr` | single-expression function | ✅ lambda sugar |
+| `elif cond` | `elseif cond` | ✅ C/Python alias |
+| `match expr { a => s, b => s }` | `if expr == a ... end` chain | ⚠️ equality dispatch |
+| `if cond:` / `while cond:` | Python-style block openers, closed by `end` | ✅ |
+| `goroutine(function() ... end)` | `coro.spawn` + shared worker pool | ✅ thread-safe (shared-state lock) |
+| `coro.chan.new() / .send(c,v) / .recv(c) / .close(c)` | ring-queue channel API | ✅ |
+
+Minimal universal-style program:
+
+```pfk
 let x = 40
 fn add(a, b)
   return a + b
@@ -132,22 +189,14 @@ match 2 {
   1 => print("one"),
   2 => print("two")
 }
-goroutine(function()
-  local c = coro.chan.new()
-  c.send(1)
-end)
 ```
 
 ## Goroutine / channel pattern
 
-`goroutine` bodies that **read or write globals** are now safe: the
-shared `gtable` / string pool are serialized by a global
-`pfk_shared_state_lock` held around every `table_get` / `table_set` /
-`intern_string` mutation, so concurrent workers cannot race the shared
-structures.  The capture-locals (upvalue) pattern is still the
-*recommended* style (it avoids the lock on the hot path and is cheaper
-on phones), but reading/writing globals directly no longer corrupts
-state.
+Goroutine bodies that **read or write globals** are safe: the shared
+`gtable` / string pool are serialized by a global shared-state lock. The
+capture-locals (upvalue) pattern remains the *recommended* style (cheaper, no
+lock on the hot path):
 
 ```pfk
 local chan_mod = coro.chan
@@ -160,39 +209,125 @@ end)
 local v = chan_mod.recv(done)
 ```
 
-The worker pool is created **lazily** and defaults to **one worker
-thread** with a 10 ms idle sleep (phone-heat friendly). A program that
-never calls `go` creates zero OS threads. Raise concurrency with
-`PFK_GO_POOL_SIZE` (capped at `min(8, nproc)`) when you can tolerate the
-extra heat, and tune `PFK_GO_IDLE_SLEEP` (default 10 ms, set 0 to
-disable) for idle behaviour.
+The worker pool is **lazy**: a program that never calls `go` creates zero OS
+threads. Default is one worker with a 10 ms idle sleep (phone-heat friendly).
+Raise it with `PFK_GO_POOL_SIZE` (capped at `min(8, nproc)`) and tune
+`PFK_GO_IDLE_SLEEP` (0 disables).
 
-## Minimal, safe program
+---
 
-Everything in this block is stable:
+## Standard library
 
-```pfk
-print("PFK demo")
-print("sum =", 1 + 2 + 3)
-print("pow =", 2 ^ 10)
-print("cmp =", 5 > 3)
-print("str =", "a" .. "b" .. "c")
-result = 9 * 9
-print("sq =", result)
-```
+Full module reference. "New" marks additions in the latest release.
 
-Run it:
+### `string`
 
-```sh
-./pfk <file.pfk>
-```
+| Function | New? | Notes / example |
+|----------|------|-----------------|
+| `string.len(s)` | | `#"abc"` is also `3` |
+| `string.sub(s, i, j)` | | negative / out-of-range indices clamped |
+| `string.byte(s, i)` | | ASCII/UTF-8 code |
+| `string.rep(s, n)` | | repeats n times |
+| `string.format(fmt, ...)` | | Lua-correct `%d %s %f` style |
+| `string.find(s, pat)` | | plain substring (no Lua patterns) |
+| `string.gsub(s, from, to)` | | global replace |
+| `string.upper(s)` / `string.lower(s)` | | case |
+| `string.reverse(s)` | new | `("hello"):reverse()` → `"olleh"` |
+| `string.trim(s)` | new | strips leading/trailing whitespace |
+| `string.startswith(s, p)` | new | returns true/false |
+| `string.endswith(s, p)` | new | returns true/false |
+
+Method-style works too: `s:upper()`, `("x"):rep(3)`.
+
+### `table`
+
+| Function | New? | Notes / example |
+|----------|------|-----------------|
+| `table.insert(t, [pos,] v)` | | append or at pos |
+| `table.remove(t, pos)` | | remove (default: last) |
+| `table.concat(t, sep, i, j)` | | `table.concat({1,2,3}, ", ")` → `"1, 2, 3"` |
+| `table.unpack(t, i, j)` | | multi-value for locals/returns |
+| `table.sort(t, cmp)` | | in-place |
+| `table.pack(...)` | new | returns `{ n = count, ... }` |
+| `table.has(t, k)` | new | key existence check (true/false) |
+| `table.clear(t)` | new | empties the table |
+
+### `math`
+
+| Function | New? | Notes |
+|----------|------|-------|
+| `math.abs / floor / ceil / sqrt / exp / log / log10` | | |
+| `math.sin / cos / tan / asin / acos / atan / atan2` | | radians |
+| `math.pow(x, y)` / `math.mod(a, b)` | | |
+| `math.max / min(a, b, ...)` | | variadic |
+| `math.random([min, max])`, `math.randomseed(n)` | | |
+| `math.huge`, `math.inf`, `math.pi` | | constants |
+| `math.deg(rad)` | new | radians → degrees |
+| `math.rad(deg)` | new | degrees → radians |
+| `math.clamp(x, lo, hi)` | new | pins x into [lo, hi]; `clamp(15, 0, 10)` → `10` |
+| `math.tau` | new | 2π |
+
+Top-level aliases: `abs`, `deg`, `rad`, `clamp`.
+
+### `os`
+
+`os.time()`, `os.clock()`, `os.date([fmt, t])`, `os.execute(cmd)` (non-blocking
+reap, 5 s default timeout), `os.remove`, `os.rename`, `os.tmpname()`,
+`os.getenv(var)`, `os.setlocale(loc)`.
+
+### `io`
+
+| Function | Notes |
+|----------|-------|
+| `io.open(path, mode)` | `mode` now honoured: `"r"` `"w"` `"a"`, with optional `"+"`/`"b"` |
+| `io.read(f, fmt)` | `"l"` line, `"L"` line-with-\n, `"a"` all, or a byte count |
+| `io.write(f, ...)` | actually writes its arguments |
+| `io.lines(f, ...)` | iterate lines |
+| `io.input / io.output` | current streams |
+| `io.close(f)` | |
+
+### `coroutine` / `coro`
+
+- `coroutine.create / resume / yield / status / wrap` — single-threaded fibers.
+- `coro.go(fn)` — spawn on the M:N pool. `goroutine(fn)` is the sugar alias.
+- `coro.sleep(ms)` — clamped to 60 s.
+- `coro.chan.new() / send(c, v) / recv(c) / close(c)` — ring-queue channels.
+
+### `utf8`
+
+`utf8.len(s)`, `utf8.codepoint(s, pos)`, `utf8.char(code)` (new).
+
+### `debug` (limited)
+
+`debug.traceback()`, `debug.getinfo`, `debug.getlocal`, `debug.setlocal`,
+`debug.getmetatable`, `debug.getupvalue`, `debug.setupvalue`,
+`debug.sethook`, `debug.gethook`, `debug.collectgarbage`.
+
+### `web`
+
+`web.listen(port)` → handle · `web.stop(srv)` · `web.serve(srv, handler)`
+· `web.route(method, path, fn)`. Loopback HTTP, inline callbacks, no
+per-request threads.
+
+### `ai`
+
+`ai.tensor`, `ai.matmul`, `ai.softmax`, `ai.sigmoid`, `ai.relu`,
+`ai.cross_entropy`, `ai.get` / `ai.set`. Numeric/ML primitives on the same VM.
+
+### Top-level (base)
+
+`print` `type` `tostring` `tonumber` `pcall` `xpcall` `assert` `error`
+`select` `pairs` `ipairs` `next` `require` `dofile` `load` `loadstring`
+`rawequal` `rawget` `rawset` `collectgarbage` `setmetatable`
+`getmetatable` — plus the top-level aliases `abs` `deg` `rad` `clamp`.
+
+---
 
 ## Token cheat-sheet
 
-- **Keywords**: `local if then else elseif end while do for function return
+- **Keywords**: `local if then else elseif elif end while do for function return
   break repeat until and or not in let fn match goroutine go chan`
 - **Literals**: numbers, strings, `true`, `false`, `nil`
-- **Operators**: `+ - * / % ^ == ~= < <= > >= .. and or not`
-- **Sugar operators**: `=>` `->` `:=` (lambdas / short assign)
-- **New keywords**: `elif` (alias for `elseif`), `fn` (lambda when followed by `(params) => expr`)
+- **Operators**: `+ - * / // % ^ == ~= != < <= > >= .. and or not`
+- **Sugar**: `=>` `->` (lambda arrows) · `:=` (short local assign)
 - **Punctuation**: `( ) { } [ ] , ; : .`

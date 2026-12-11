@@ -1,4 +1,7 @@
-# PFK Speed Optimizations (BRRR Mode)
+# PFK Speed Optimizations (BRRR notes)
+
+> Some items are done, some are ideas. Read
+> `docs/ARCHITECTURE.md` for the settled design; this file is the scratchpad.
 
 ## Benchmark Baseline (O2 build on Termux phone)
 ```
@@ -45,5 +48,15 @@ global inc     500k             0.16s
 1. Remove lock/unlock overhead when pfk_pool_active == 0 by testing once per function: `if (!pfk_pool_active) { /* fast path */ }` vs using PFK_LOCK which already has this check but adds branch mispredict penalty even when idle
 
 ## Implementation Order (test-driven)
-1. Verify baseline pass: `make test && ./pfk tmp/bench.pfk` → time it twice, take median
+
+Baseline: `make test`, then time `./pfk tests/bench.pfk` (moved out of tmp/) a few
+times and take the median.
+
+| # | Task | Status |
+|---|------|--------|
+| 1 | Per-opcode cases without nested switch; `x^2` inlined; integer-only concat fast path; direct nil/false checks in NOT/IF | done (lvm.c) |
+| 2 | Constant folding of literal arithmetic at compile time | done (lcompile.c; tests/kfold.pfk) |
+| 3 | Computed-goto dispatch | open (try under GCC/Clang, fall back to ordered switch) |
+| 4 | Cache `L->thread.stack` alias in hot loops; keep small helpers static inline in lcore.h | open |
+| 5 | Fast-path table ops when pool inactive (`pfk_pool_active` checked once per call) | open | → time it twice, take median
 2. Apply computed goto dispatch → retest ✓→ speed up ~15% if GCC/Clang support it else fall back to switch but reorder opcodes by frequency from compiler analysis or runtime profiling later

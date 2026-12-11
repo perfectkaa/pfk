@@ -1,3 +1,6 @@
+> **Status:** point-in-time audit snapshot — most findings have since been
+> fixed. Read as history of the audit, not as the current code state.
+
 # Audit: lweb / lai / lstate / ltable / lapi / lcoro2 / lcorolib / lmain
 
 Read-only audit by agent_f6b91a62. **No source files were changed.** Line numbers are approximate (±3 lines).

@@ -1,3 +1,6 @@
+> **Status:** point-in-time audit snapshot — most findings have since been
+> fixed. Read as history of the audit, not as the current code state.
+
 # Stdlib audit (read-only: no src/ files changed)
 
 This is a static audit. I did not run the repros. Line numbers marked `~` are approximate, so use the function names to find the code.
