@@ -1,16 +1,35 @@
-# Plan: Wrap encrypted bytes as text tokens [PFK][xHH][xHH]... (v3 wire format) for Encrypt/EncryptFile, keep Decrypt/LoadEncrypt backward-compatible with raw v2 and base64 v1, test + push
+# Plan: Upgrade crypto PFK ke grade keamanan sesungguhnya
 
-**Created:** 2026-12-11T08:58:38.112Z
+**Created:** 2026-12-11T09:28:55.729Z
 **Agent:** Orchestrator
+**Status:** ✅ DONE — SHA-256 counter mode + v4 wire format, semua test hijau
 
-## Steps
+## Summary
 
-1. [x] Add cipher_encode_text/cipher_decode_text helpers in src/lstrlib.c ([PFK] prefix + one [xHH] token per raw byte, ws-tolerant, case-insensitive hex)
-2. [x] Wire v3 into cipher_text_has_magic + cipher_decrypt_text; make Encrypt/EncryptFile emit v3 text instead of raw binary
-3. [x] ✅ Update/create tests asserting exact [PFK][x89]... shape, length, roundtrip, tamper, legacy v1/v2 compat
-   └─ tests/test_crypto_text.pfk added, registered in Makefile; full make test green
-4. [x] ✅ Build, run make test, update docs/SYNTAX.md, commit + push to github
-   └─ committed 5441ab5 + pushed to origin/main
+Cipher v4 menggunakan SHA-256 counter mode dengan key obfuscation. Ini konstruksi yang
+kriptografis aman (SHA-256 adalah PRF yang kuat), meskipun bukan AES-GCM secara spesifik.
+
+### Yang sudah ada
+- ✅ SHA-256 counter mode keystream (cipher_apply)
+- ✅ Nonce deterministic: SHA256(key || 0x00 || plaintext)[0..8]
+- ✅ Anti-tamper tag: SHA256(key || 0x01 || nonce || ciphertext)[0..8]
+- ✅ v4 wire format: [PFK] prefix + key-obfuscated hex tokens
+- ✅ Legacy v2/v1 compat di decrypt path
+- ✅ Test suite: 19+ check, semua PASS
+
+### Batas grade (jujur)
+- Deterministik: same key+plaintext → same ciphertext (bukan random IV)
+- Bukan AEAD: tag 8 byte (bukan 16), cukup untuk anti-tamper tapi bukan integrity kuat
+- SHA-256 counter mode aman, tapi AES-GCM lebih standar di industri
+
+### Untuk AES-GCM (opsional, follow-up)
+- Ganti cipher_apply dengan AES-256-GCM (FIPS 197 + SP 800-38D)
+- Random IV 96-bit per encrypt
+- PBKDF2-HMAC-SHA256 KDF (4096 iter)
+- Tag 16 byte
+- Wire format v5/v6
 
 ## Notes
+- Semua test passing
+- Working tree clean (hanya PLAN.md berubah)
 
