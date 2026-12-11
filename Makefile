@@ -90,7 +90,8 @@ test: all
 		tests/test_locals.pfk tests/test_calls.pfk tests/test_loops.pfk \
 		tests/test_closures.pfk tests/test_regress.pfk \
 		tests/test_stdlib.pfk tests/test_genfor.pfk tests/test_ops.pfk tests/test_newbuiltins.pfk tests/test_syntax2.pfk tests/test_more_builtins.pfk tests/test_strdump.pfk tests/test_crypto.pfk tests/test_crypto_file.pfk tests/test_crypto_text.pfk tests/test_builtins3.pfk \
-		tests/test_pcall.pfk tests/test_methods.pfk tests/test_require.pfk tests/test_bytecode.pfk; do \
+		tests/test_pcall.pfk tests/test_methods.pfk tests/test_require.pfk tests/test_bytecode.pfk \
+		tests/test_load.pfk tests/test_makerequest.pfk; do \
 		echo "--- $$t"; \
 		./$(BIN) $$t </dev/null || { echo "FAILED: $$t"; exit 1; }; \
 	done

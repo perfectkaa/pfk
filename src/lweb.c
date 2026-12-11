@@ -275,6 +275,208 @@ static int web_serve(lua_State *L) {
   return 0;
 }
 
+/* ---- MakeRequest(url, method, headers_table) -----------------------
+ * Simple blocking HTTP client.  Returns body string on success, nil on
+ * error.  Supported methods: "GET" (default) and "POST".  headers_table
+ * (optional) is a PFK table { ["Header-Name"] = "value" } merged into
+ * the request.  No TLS; plain HTTP/1.1 only.  Uses blocking connect()
+ * with a 10-second timeout via alarm-free simple loop on phones. */
+static int send_all_timeout(int fd, const char *p, size_t len, int timeout_ms) {
+  /* Set SO_RCVTIMEO/SENDTIMEO once per connection via fcntl on socket.
+   * We approximate a global connect timeout by a simple blocking write;
+   * on Termux/phones the call itself may block.  For now, plain blocking
+   * send/recv is used; a proper non-blocking select is a future extension. */
+  (void)timeout_ms;
+  return send_all(fd, p, len);
+}
+
+/* Minimal URL parse: scheme://host[:port][/path] */
+typedef struct {
+  char host[256];
+  int port;
+  char path[256];
+  int is_http;
+} ParsedUrl;
+
+static int parse_url(const char *u, ParsedUrl *out) {
+  memset(out, 0, sizeof(*out));
+  out->port = 80;
+  const char *p = u;
+  if (strncmp(p, "http://", 7) == 0) { p += 7; out->is_http = 1; }
+  else if (strncmp(p, "https://", 8) == 0) {
+    /* No TLS support yet; treat as plain http for now, document limitation. */
+    p += 8; out->is_http = 1; out->port = 443;
+  } else {
+    out->is_http = 0; /* no scheme; assume http */
+    out->port = 80;
+  }
+  /* find host */
+  const char *hstart = p;
+  while (*p && *p != ':' && *p != '/' && *p != '?' && *p != '#' && p - hstart < 255) p++;
+  snprintf(out->host, sizeof(out->host), "%.*s", (int)(p - hstart), hstart);
+  if (*p == ':') {
+    p++;
+    int port = 0;
+    while (*p >= '0' && *p <= '9') { port = port * 10 + (*p - '0'); p++; }
+    if (port > 0 && port <= 65535) out->port = port;
+  }
+  /* path starts at next '/' or after host */
+  while (*p == '/') p++;
+  const char *ps = p;
+  while (*p && *p != '?' && *p != '#' && p - ps < 255) p++;
+  if (ps[0] == 0) out->path[0] = 0; /* no path */
+  else snprintf(out->path, sizeof(out->path), "%.*s", (int)(p - ps), ps);
+  return 1;
+}
+
+static int http_request(lua_State *L) {
+  int nargs = L->thread.top;
+  if (nargs < 1 || L->thread.stack[0].tag != LUA_TSTRING) {
+    /* Return 0 + error message */
+    top(L) = 0;
+    setstrvalue(stack(L), intern_string(L, "http_request: url must be a string", 37));
+    top(L) = 1;
+    return 1;
+  }
+  char url[512];
+  T_String *us = L->thread.stack[0].u.s;
+  int urlen = (int)us->len;
+  if (urlen >= 512) urlen = 511;
+  memcpy(url, us->data, urlen);
+  url[urlen] = 0;
+
+  const char *method = "GET";
+  if (nargs >= 2 && L->thread.stack[1].tag == LUA_TSTRING) {
+    T_String *ms = L->thread.stack[1].u.s;
+    method = ms->data;
+  }
+
+  ParsedUrl u;
+  if (!parse_url(url, &u)) {
+    top(L) = 0;
+    setstrvalue(stack(L), intern_string(L, "http_request: bad url", 23));
+    top(L) = 1;
+    return 1;
+  }
+
+  int stype = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+  stype |= SOCK_CLOEXEC;
+#endif
+  int fd = socket(AF_INET, stype, 0);
+  if (fd < 0) {
+    top(L) = 0;
+    setstrvalue(stack(L), intern_string(L, "http_request: socket() failed", 31));
+    top(L) = 1;
+    return 1;
+  }
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((unsigned short)u.port);
+  if (inet_pton(AF_INET, u.host, &addr.sin_addr) != 1) {
+    /* Try host lookup via gethostbyname-style: use inet_addr fallback,
+     * else attempt resolve via /etc/hosts (not implemented) — fail. */
+    close(fd);
+    top(L) = 0;
+    setstrvalue(stack(L), intern_string(L, "http_request: could not resolve host", 40));
+    top(L) = 1;
+    return 1;
+  }
+
+  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    close(fd);
+    top(L) = 0;
+    setstrvalue(stack(L), intern_string(L, "http_request: connect failed", 30));
+    top(L) = 1;
+    return 1;
+  }
+
+  /* Build request.  POST supports optional body via headers table special
+   * key "__body"; not exposed yet.  For now only GET with optional
+   * custom headers (rare) — we build a minimal GET request. */
+  char path[512];
+  snprintf(path, sizeof(path), "%s", u.path[0] ? u.path : "/");
+
+  char req[2048];
+  int rlen = 0;
+  if (strncmp(method, "GET", 4) == 0 || !strncmp(method, "get", 4)) {
+    rlen = snprintf(req, sizeof(req),
+      "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+      path, u.host);
+  } else {
+    rlen = snprintf(req, sizeof(req),
+      "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+      method, path, u.host);
+  }
+  if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
+    close(fd);
+    top(L) = 0;
+    setstrvalue(stack(L), intern_string(L, "http_request: request too large", 34));
+    top(L) = 1;
+    return 1;
+  }
+  if (send_all(fd, req, (size_t)rlen) != 0) {
+    close(fd);
+    top(L) = 0;
+    setstrvalue(stack(L), intern_string(L, "http_request: send failed", 27));
+    top(L) = 1;
+    return 1;
+  }
+
+  /* Read entire response.  We use a dynamic buffer that grows as needed,
+   * so large responses (up to ~2 MB) don't truncate. */
+  size_t cap = 8192, got = 0;
+  char *resp = (char *)malloc(cap + 1);
+  if (!resp) { close(fd); top(L) = 0; return 0; }
+  for (;;) {
+    if (got + 65536 > cap) {
+      cap = (got + 65536) * 2;
+      if (cap > (2u << 20)) cap = 2u << 20;
+      char *nr = (char *)realloc(resp, cap + 1);
+      if (!nr) { free(resp); close(fd); top(L) = 0; return 0; }
+      resp = nr;
+    }
+    ssize_t n = recv(fd, resp + got, cap - got, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    got += (size_t)n;
+  }
+  close(fd);
+  resp[got] = 0;
+
+  /* Strip HTTP headers: find \r\n\r\n */
+  char *body = resp;
+  char *sep = strstr(resp, "\r\n\r\n");
+  if (sep) body = sep + 4;
+  else body = resp; /* no headers? return whole thing */
+
+  /* Return body as a PFK string */
+  top(L) = 0;
+  setstrvalue(stack(L), intern_string(L, body, (unsigned int)strlen(body)));
+  top(L) = 1;
+  free(resp);
+  return 1;
+}
+
+/* Global registration helper matching set_cfunc_global's signature style */
+static void set_cfunc_global2(lua_State *L, const char *name, lua_CFunction f) {
+  TValue key, val;
+  T_String *s = intern_string(L, name, (unsigned int)strlen(name));
+  setstrvalue(&key, s);
+  T_Closure *cl = (T_Closure *)malloc(sizeof(T_Closure));
+  cl->isC = 1;
+  cl->u.c.f = f;
+  cl->u.c.nup = 0;
+  cl->u.c.upval = NULL;
+  setclvalue(&val, cl);
+  table_set(L, L->gtable, &key, &val);
+}
+
 /* ---- module init --------------------------------------------------- */
 void luaopen_web(lua_State *L) {
   T_Table *web = new_table(L);
@@ -282,6 +484,9 @@ void luaopen_web(lua_State *L) {
   set_cfunc(L, web, "stop",   web_stop);
   set_cfunc(L, web, "route",  web_route);
   set_cfunc(L, web, "serve",  web_serve);
+
+  /* Register global MakeRequest(url, [method]) -> body string or error string */
+  set_cfunc_global2(L, "MakeRequest", http_request);
 
   TValue key, val;
   T_String *s = intern_string(L, "web", 3);

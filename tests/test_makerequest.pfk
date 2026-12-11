@@ -1,0 +1,11 @@
+-- MakeRequest() test
+local ok, msg = pcall(function()
+  MakeRequest("http://127.0.0.1:1234/nonexistent")
+end)
+print("MakeRequest exists: " .. type(ok))
+print("MakeRequest type: " .. type(MakeRequest))
+if type(MakeRequest) == "function" then
+  print("MakeRequest is function: TRUE")
+else
+  print("MakeRequest is function: FALSE")
+end

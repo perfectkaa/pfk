@@ -1,0 +1,10 @@
+-- Load() test
+local f = load("return 42")
+assert(f() == 42, "Load test failed")
+print("Load test: PASSED")
+
+assert(load("return 'hello'")() == "hello", "Load string test failed")
+print("Load string: PASSED")
+
+assert(load("print('nested'); return {a=1, b='x'}")() == {a=1, b="x"}, "Load nested table failed")
+print("Load nested: PASSED")
