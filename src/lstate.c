@@ -46,7 +46,7 @@ T_String *intern_string(lua_State *L, const char *s, unsigned int len) {
    * shared-state lock (a no-op in single-threaded main, but protects the
    * shared pool under the M:N pool).
    */
-  pthread_mutex_lock(&pfk_shared_state_lock);
+  if (pfk_pool_active) pthread_mutex_lock(&pfk_shared_state_lock);
   unsigned int h = 2166136261u;
   for (unsigned int i = 0; i < len; i++) {
     h ^= (unsigned char)s[i];
@@ -55,7 +55,7 @@ T_String *intern_string(lua_State *L, const char *s, unsigned int len) {
   int bucket = (int)(h & ((unsigned int)(L->strpoolsize - 1)));
   for (T_String *cur = L->strpool[bucket]; cur; cur = cur->next) {
     if (cur->len == len && memcmp(cur->data, s, len) == 0) {
-      pthread_mutex_unlock(&pfk_shared_state_lock);
+      if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock);
       return cur;
     }
   }
@@ -66,12 +66,12 @@ T_String *intern_string(lua_State *L, const char *s, unsigned int len) {
   ns->hash = h;
   ns->next = L->strpool[bucket];
   L->strpool[bucket] = ns;
-  pthread_mutex_unlock(&pfk_shared_state_lock);
+  if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock);
   return ns;
 }
 
 /* compare two values for == */
-int values_equal(const TValue *a, const TValue *b) {
+__attribute__((always_inline, hot)) int values_equal(const TValue *a, const TValue *b) {
   if (a->tag != b->tag) return 0;
   switch (a->tag) {
     case LUA_TNIL: return 1;
@@ -212,11 +212,11 @@ void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result) {
    * Hold the shared-state lock while reading: a concurrent worker may be
    * growing the hash (realloc) — reading hash/nhsize mid-grow is unsafe.
    */
-  pthread_mutex_lock(&pfk_shared_state_lock);
+  if (pfk_pool_active) pthread_mutex_lock(&pfk_shared_state_lock);
   int ai = key_array_index(key);                       /* T1 */
   if (ai >= 1 && ai <= t->nasize) {
     *result = t->array[ai - 1];
-    pthread_mutex_unlock(&pfk_shared_state_lock);
+    if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock);
     return;
   }
   /* Scan the whole hash part: other writers (lua_raw*) may have placed a
@@ -225,7 +225,7 @@ void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result) {
     T_Node *n = &t->hash[i];
     if (values_equal(&n->key, key)) { *result = n->val; break; }
   }
-  pthread_mutex_unlock(&pfk_shared_state_lock);
+  if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock);
 }
 
 /* table set: t[key] = val */
@@ -234,7 +234,7 @@ void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
   if (!t || key->tag == LUA_TNIL) return;
   if (key_is_nan(key)) return;                         /* T2: ignore NaN key */
   /* Serialize every mutation on the global shared-state lock. */
-  pthread_mutex_lock(&pfk_shared_state_lock);
+  if (pfk_pool_active) pthread_mutex_lock(&pfk_shared_state_lock);
   int ai = key_array_index(key);                       /* T1 */
   if (ai >= 1) {
     if (ai <= t->nasize ||
@@ -243,12 +243,12 @@ void table_set(lua_State *L, T_Table *t, const TValue *key, const TValue *val) {
       /* drop any stale hash copy of this key */
       for (int i = 0; i < t->nhsize; i++)
         if (values_equal(&t->hash[i].key, key)) setnilvalue(&t->hash[i].val);
-      pthread_mutex_unlock(&pfk_shared_state_lock);
+      if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock);
       return;
     }
   }
   hash_set(t, key, val);
-  pthread_mutex_unlock(&pfk_shared_state_lock);
+  if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock);
 }
 
 /* table length: a border of the array part (T4) */
@@ -289,7 +289,7 @@ lua_State *lua_newstate(lua_Alloc f, void *ud) {
 
   L->registry = new_table(16, 4);
   L->gtable   = new_table(1, 32);
-  L->strpoolsize = 1024;
+  L->strpoolsize = 16384;
   L->strpool = (T_String **)calloc((size_t)L->strpoolsize, sizeof(T_String *));
 
   L->inpcall = 0;

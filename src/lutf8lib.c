@@ -141,9 +141,22 @@ static int u_codepoint(lua_State *L) {
   return 1;
 }
 
+
+static int utf8_char_fn(lua_State *L){
+ double cp=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;
+ char buf[5]; int n=0;
+ unsigned long code=(unsigned long)cp;
+ if(code<0x80){buf[n++]=(char)code;}
+ else if(code<0x800){buf[n++]= (char)(0xC0|(code>>6)); buf[n++]= (char)(0x80|(code&0x3F));}
+ else if(code<0x10000){buf[n++]= (char)(0xE0|(code>>12)); buf[n++]= (char)(0x80|((code>>6)&0x3F)); buf[n++]= (char)(0x80|(code&0x3F));}
+ else {buf[n++]= (char)(0xF0|(code>>18)); buf[n++]= (char)(0x80|((code>>12)&0x3F)); buf[n++]= (char)(0x80|((code>>6)&0x3F)); buf[n++]= (char)(0x80|(code&0x3F));}
+ buf[n]=0;
+ top(L)=0; setstrvalue(stack(L),intern_string(L,buf,n)); top(L)=1; return 1;
+}
 void luaopen_utf8(lua_State *L) {
   T_Table *lib = get_subtable(L, "utf8");
   set_cfunc_in_table(L, lib, "len", u_len);
   set_cfunc_in_table(L, lib, "offset", u_offset);
   set_cfunc_in_table(L, lib, "codepoint", u_codepoint);
+  set_cfunc_in_table(L, lib, "char", utf8_char_fn);
 }

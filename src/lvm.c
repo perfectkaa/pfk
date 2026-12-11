@@ -463,6 +463,7 @@ volatile int go_shutdown = 0;
  * Static init (PTHREAD_MUTEX_INITIALIZER) so it is usable before any
  * pool init. */
 pthread_mutex_t pfk_shared_state_lock = PTHREAD_MUTEX_INITIALIZER;
+volatile int pfk_pool_active = 0;
 
 static int pool_size(void) {
   /* Phone-friendly: default 1 worker (minimum heat on Termux).
@@ -593,13 +594,13 @@ static void pool_init(lua_State *parent) {
       g_workers[i].started = 0;
   }
   g_nworkers   = n;
-  g_pool_ready = 1;
+  g_pool_ready = 1; pfk_pool_active = 1;
 }
 
 /* Drain the queue, join workers, free the pool.  Idempotent. */
 void pfk_go_shutdown(void) {
   if (go_shutdown) return;
-  go_shutdown = 1;
+  go_shutdown = 1; pfk_pool_active = 0;
   if (!g_pool_ready) return;
 
   pthread_mutex_lock(&g_gq->m);
@@ -803,6 +804,34 @@ static int exec_lua(lua_State *L, T_Closure *cl, int base, int nargs, int nresul
   return r_;
 }
 
+/* BRRR: format a concat operand into buf (cap bytes).  Integral numbers
+ * with |n| < 1e14 skip snprintf; output is byte-identical to "%.14g". */
+static inline int concat_piece(const TValue *v, char *buf, int cap) {
+  if (v->tag == LUA_TSTRING) {
+    int l = (int)v->u.s->len;
+    if (l > cap) l = cap;
+    memcpy(buf, v->u.s->data, (size_t)l);
+    return l;
+  }
+  double d = v->tag == LUA_TNUMBER ? v->u.n : (v->tag == LUA_TBOOLEAN ? 1.0 : 0.0);
+  char tmp[32];
+  int n;
+  if (d > -1e14 && d < 1e14 && d == (double)(long long)d && !(d == 0 && signbit(d))) {
+    long long iv = (long long)d;
+    unsigned long long u = iv < 0 ? (unsigned long long)(-iv) : (unsigned long long)iv;
+    char rev[24]; int rn = 0;
+    do { rev[rn++] = (char)('0' + (u % 10)); u /= 10; } while (u);
+    n = 0;
+    if (iv < 0) tmp[n++] = '-';
+    while (rn) tmp[n++] = rev[--rn];
+  } else {
+    n = snprintf(tmp, sizeof(tmp), "%.14g", d);
+  }
+  if (n > cap) n = cap;
+  memcpy(buf, tmp, (size_t)n);
+  return n;
+}
+
 static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
   int nresults = 0;
   (void)nresults;
@@ -828,7 +857,10 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
   for (int i = nargs + 1; i <= cl->u.l.p->numparams; i++)
     setnilvalue(&L->thread.stack[reg_base + i]);
 
+  TValue *stack_base = L->thread.stack + reg_base;
+  const int _trace_vm = trace_vm();
   while (pc < code + ncode) {
+    stack_base = L->thread.stack + reg_base;
     Bytecode inst = *pc++;
     int op = OP_GET_OPCODE(inst);
     int a = OP_GET_A(inst);
@@ -836,14 +868,14 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
     int c = OP_GET_C(inst);
     int sBx = OP_GET_sBx(inst);
     int sC  = OP_GET_sC(inst);
-    TValue *dst = &L->thread.stack[reg_base + a];
-    if (trace_vm())
+    TValue *dst = &stack_base[a];
+    if (_trace_vm)
       fprintf(stderr, "  [VM %p] pc=%ld op=%d a=%d b=%d c=%d sBx=%d\n",
         (void*)cl, (long)(pc - code - 1), op, a, b, c, sBx);
 
     switch (op) {
       case OP_MOVE:
-        *dst = L->thread.stack[reg_base + b];
+        *dst = stack_base[b];
         break;
 
       case OP_LOADK: {
@@ -866,9 +898,13 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
           setnilvalue(&L->thread.stack[reg_base + i]);
         break;
 
-      case OP_NOT:
-        setbvalue(dst, isfalse(&L->thread.stack[reg_base + b]) ? 1 : 0);
+      case OP_NOT: {
+        /* BRRR: inline isfalse to avoid function call overhead */
+        const TValue *sb = &stack_base[b];
+        int fb = (sb->tag == LUA_TNIL) || (sb->tag == LUA_TBOOLEAN && !sb->u.b);
+        dst->tag = LUA_TBOOLEAN; dst->u.b = fb ? 1 : 0;
         break;
+      }
 
       case OP_LEN: {
         int len = table_len(L, &L->thread.stack[reg_base + b]);
@@ -880,73 +916,76 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
         TValue *l = &L->thread.stack[reg_base + b];
         TValue *r = &L->thread.stack[reg_base + c];
         char buf[1024];
-        int pos = 0;
-        if (l->tag == LUA_TSTRING) {
-          int ll = (int)l->u.s->len;
-          if (ll > 1020) ll = 1020;
-          memcpy(buf + pos, l->u.s->data, ll); pos += ll;
-        } else {
-          char tmp[32];
-          int n = snprintf(tmp, 32, "%.14g",
-            l->tag == LUA_TNUMBER ? l->u.n :
-            (l->tag == LUA_TBOOLEAN ? 1.0 : 0.0));
-          if (n > 1020 - pos) n = 1020 - pos;
-          memcpy(buf + pos, tmp, n); pos += n;
-        }
-        if (r->tag == LUA_TSTRING) {
-          int rl = (int)r->u.s->len;
-          if (rl > 1020 - pos) rl = 1020 - pos;
-          memcpy(buf + pos, r->u.s->data, rl); pos += rl;
-        } else {
-          char tmp[32];
-          int n = snprintf(tmp, 32, "%.14g",
-            r->tag == LUA_TNUMBER ? r->u.n :
-            (r->tag == LUA_TBOOLEAN ? 1.0 : 0.0));
-          if (n > 1020 - pos) n = 1020 - pos;
-          memcpy(buf + pos, tmp, n); pos += n;
-        }
+        int pos = concat_piece(l, buf, 1020);
+        pos += concat_piece(r, buf + pos, 1020 - pos);
         buf[pos] = 0;
         setstrvalue(dst, intern_string(L, buf, (unsigned int)pos));
         break;
       }
 
-      case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
-      case OP_MOD: case OP_POW: {
-        double av = L->thread.stack[reg_base + b].tag == LUA_TNUMBER
-                   ? L->thread.stack[reg_base + b].u.n : 0;
-        double bv = L->thread.stack[reg_base + c].tag == LUA_TNUMBER
-                   ? L->thread.stack[reg_base + c].u.n : 0;
-        double res;
-        switch (op) {
-          case OP_ADD: res = av + bv; break;
-          case OP_SUB: res = av - bv; break;
-          case OP_MUL: res = av * bv; break;
-          /* BUGFIX: x/0 returned 0; IEEE semantics like Lua (inf / nan) */
-          case OP_DIV: res = av / bv; break;
-          case OP_MOD: {
-            res = fmod(av, bv);
-            if (res != 0 && ((res < 0) != (bv < 0))) res += bv;
-            break;
-          }
-          case OP_POW: res = pow(av, bv); break;
-          default: res = 0;
-        }
-        setnvalue(dst, res);
+      /* BRRR: one case per arith op (no nested switch on the hot path).
+       * Non-number operands still read as 0, exactly as before. */
+#define PFK_NUM(r) (PFK_LIKELY((r).tag == LUA_TNUMBER) ? (r).u.n : 0.0)
+      case OP_ADD: {
+        double av = PFK_NUM(stack_base[b]), bv = PFK_NUM(stack_base[c]);
+        dst->tag = LUA_TNUMBER; dst->u.n = av + bv;
+        break;
+      }
+      case OP_SUB: {
+        double av = PFK_NUM(stack_base[b]), bv = PFK_NUM(stack_base[c]);
+        dst->tag = LUA_TNUMBER; dst->u.n = av - bv;
+        break;
+      }
+      case OP_MUL: {
+        double av = PFK_NUM(stack_base[b]), bv = PFK_NUM(stack_base[c]);
+        dst->tag = LUA_TNUMBER; dst->u.n = av * bv;
+        break;
+      }
+      case OP_DIV: {  /* IEEE semantics like Lua (inf / nan) */
+        double av = PFK_NUM(stack_base[b]), bv = PFK_NUM(stack_base[c]);
+        dst->tag = LUA_TNUMBER; dst->u.n = av / bv;
+        break;
+      }
+      case OP_MOD: {
+        double av = PFK_NUM(stack_base[b]), bv = PFK_NUM(stack_base[c]);
+        double res = fmod(av, bv);
+        if (res != 0 && ((res < 0) != (bv < 0))) res += bv;
+        dst->tag = LUA_TNUMBER; dst->u.n = res;
+        break;
+      }
+      case OP_POW: {
+        double av = PFK_NUM(stack_base[b]), bv = PFK_NUM(stack_base[c]);
+        double res = (bv == 2.0) ? av * av : pow(av, bv);
+        dst->tag = LUA_TNUMBER; dst->u.n = res;
         break;
       }
 
       case OP_UNM: {
-        double av = L->thread.stack[reg_base + b].tag == LUA_TNUMBER
-                   ? L->thread.stack[reg_base + b].u.n : 0;
-        setnvalue(dst, -av);
+        double av = PFK_NUM(stack_base[b]);
+        dst->tag = LUA_TNUMBER; dst->u.n = -av;
         break;
       }
+#undef PFK_NUM
 
       case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
       case OP_GT: case OP_GE: {
-        TValue *l = &L->thread.stack[reg_base + b];
-        TValue *r = &L->thread.stack[reg_base + c];
+        TValue *l = &stack_base[b];
+        TValue *r = &stack_base[c];
         int res = 0;
+        /* BRRR: number/number fast path (the common loop-condition case). */
+        if (PFK_LIKELY(l->tag == LUA_TNUMBER && r->tag == LUA_TNUMBER)) {
+          double x = l->u.n, y = r->u.n;
+          switch (op) {
+            case OP_EQ: res = x == y; break;
+            case OP_NE: res = x != y; break;
+            case OP_LT: res = x < y;  break;
+            case OP_LE: res = x <= y; break;
+            case OP_GT: res = x > y;  break;
+            default:    res = x >= y; break;
+          }
+          dst->tag = LUA_TBOOLEAN; dst->u.b = res;
+          break;
+        }
         switch (op) {
           case OP_EQ:  res = values_equal(l, r); break;
           case OP_NE:  res = !values_equal(l, r); break;
@@ -985,10 +1024,12 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
         pc = code + signext_sbx(sBx);
         break;
 
-      case OP_IF:
-        if (isfalse(&L->thread.stack[reg_base + a]))
+      case OP_IF: {
+        const TValue *cv = dst;  /* dst == &stack_base[a] */
+        if (cv->tag == LUA_TNIL || (cv->tag == LUA_TBOOLEAN && !cv->u.b))
           pc = code + signext_sbx(sBx);
         break;
+      }
 
       case OP_IFEQ:
         if (values_equal(&L->thread.stack[reg_base + a],

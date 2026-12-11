@@ -116,6 +116,9 @@ they lower to.
 | `fn name(args) ... end` | function declaration | Real closures: stores to a visible local if one exists, else a global |
 | `match expr { a => stmt, b => stmt }` | `if expr == a then ... end` chain | Rust-style equality dispatch |
 | `if cond:` / `while cond:` (colon form) | same as `if cond then` / `while cond do` | Python-style block openers, closed by `end` |
+| `fn(a, b) => expr` / `fn(a) -> expr` | `function(a,b) return expr end` | Lambda sugar: single-expression function, `=>` or `->` arrow |
+| `name := expr` | `local name = expr` | Short local assign (Rust/JS-style), statement start only |
+| `elif cond` | `elseif cond` | C/Python alias for `elseif` |
 | `goroutine(function() ... end)` | `coro.spawn(...)` + shared worker pool | Go-style; pool is a single OS thread on phones by default |
 | `coro.chan.new()` / `.send(c, v)` / `.recv(c)` / `.close(c)` | lcoro2 ring-queue channel API | Thread-safe when used with captured LOCALS (upvalues) |
 
@@ -190,4 +193,6 @@ Run it:
   break repeat until and or not in let fn match goroutine go chan`
 - **Literals**: numbers, strings, `true`, `false`, `nil`
 - **Operators**: `+ - * / % ^ == ~= < <= > >= .. and or not`
+- **Sugar operators**: `=>` `->` `:=` (lambdas / short assign)
+- **New keywords**: `elif` (alias for `elseif`), `fn` (lambda when followed by `(params) => expr`)
 - **Punctuation**: `( ) { } [ ] , ; : .`

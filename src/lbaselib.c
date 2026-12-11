@@ -714,6 +714,14 @@ void lua_pushcfunction_stub(lua_State *L, lua_CFunction f) {
 /* ---------- register ---------- */
 extern int m_abs(lua_State *L);  /* defined in lmathlib.c */
 
+
+/* BRRR: extra top-level aliases for frequently used math/string helpers */
+extern int m_deg(lua_State *L);
+extern int m_rad(lua_State *L);
+extern int m_clamp(lua_State *L);
+extern int m_max(lua_State *L);
+extern int m_min(lua_State *L);
+extern int m_random(lua_State *L);
 void luaopen_base(lua_State *L) {
   set_cfunc_global(L, "print", l_print);
   set_cfunc_global(L, "type", l_type);
@@ -766,6 +774,11 @@ void luaopen_base(lua_State *L) {
    * `string.upper`, etc. */
   set_cfunc_global(L, "abs", m_abs);
   set_num_global(L, "pi", M_PI);
+
+  /* extra math aliases */
+  set_cfunc_global(L, "deg", m_deg);
+  set_cfunc_global(L, "rad", m_rad);
+  set_cfunc_global(L, "clamp", m_clamp);
 
   /* _VERSION and _G */
   set_str_global(L, "_VERSION", PFK_VERSION);

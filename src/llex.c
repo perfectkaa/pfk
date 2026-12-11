@@ -60,6 +60,7 @@ Token lex(Lexer *lx) {
     else if (len==4 && !strcmp(name,"then"))     t.kind = T_THEN;
     else if (len==4 && !strcmp(name,"else"))     t.kind = T_ELSE;
     else if (len==6 && !strcmp(name,"elseif"))   t.kind = T_ELSEIF;
+    else if (len==4 && !strcmp(name,"elif"))       t.kind = T_ELSEIF;
     else if (len==3 && !strcmp(name,"end"))      t.kind = T_END;
     else if (len==2 && !strcmp(name,"do"))       t.kind = T_DO;
     else if (len==5 && !strcmp(name,"while"))    t.kind = T_WHILE;
@@ -133,6 +134,8 @@ Token lex(Lexer *lx) {
   if (s[0] == '>' && s[1] == '=') { t.kind = T_GEQ; lx->pos += 2; return t; }
   if (s[0] == '=' && s[1] == '=') { t.kind = T_OP; t.op = LOP_EQ;   lx->pos += 2; return t; }
   if (s[0] == '=' && s[1] == '>') { t.kind = T_OP; t.op = LOP_ARROW; lx->pos += 2; return t; }
+  if (s[0] == '-' && s[1] == '>') { t.kind = T_OP; t.op = LOP_ARRR;  lx->pos += 2; return t; }
+  if (s[0] == ':' && s[1] == '=') { t.kind = T_OP; t.op = LOP_SAYEQ; lx->pos += 2; return t; }
   if (s[0] == '!' && s[1] == '=') { t.kind = T_OP; t.op = LOP_NEQ;  lx->pos += 2; return t; }
   /* Lua's not-equal operator is `~=` (tilde).  Also accept `!=` above as a
    * convenient alias.  Without this, `3 ~= 10` was lexed as `~` (skipped)

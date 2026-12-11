@@ -11,6 +11,18 @@
 #ifndef lcore_h
 #define lcore_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#define PFK_HOT __attribute__((hot))
+#define PFK_ALWAYS_INLINE __attribute__((always_inline)) static inline
+#define PFK_LIKELY(x) __builtin_expect((x),1)
+#define PFK_UNLIKELY(x) __builtin_expect((x),0)
+#else
+#define PFK_HOT
+#define PFK_ALWAYS_INLINE static inline
+#define PFK_LIKELY(x) (x)
+#define PFK_UNLIKELY(x) (x)
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -266,6 +278,9 @@ int  table_len(lua_State *L, const TValue *v);
  * goroutine workers mutate concurrently (table grow via realloc + strpool
  * chaining).  Held around table_set + intern_string in lstate.c. */
 extern pthread_mutex_t pfk_shared_state_lock;
+extern volatile int pfk_pool_active;
+#define PFK_LOCK() do { if (pfk_pool_active) pthread_mutex_lock(&pfk_shared_state_lock); } while(0)
+#define PFK_UNLOCK() do { if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock); } while(0)
 
 /* string helpers */
 T_String *intern_string(lua_State *L, const char *s, unsigned int len);
@@ -306,6 +321,7 @@ void pfk_go_shutdown(void);
  * other blocking C loops so they can exit before shared state is freed.
  * Defined in lvm.c. */
 extern volatile int go_shutdown;
+extern volatile int pfk_pool_active;
 
 /* Run a C callback on the shared worker pool without spawning a new
  * OS thread.  Used by lweb.c to handle HTTP requests on the pool.

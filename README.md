@@ -50,7 +50,8 @@ PFK 2.0 is an experimental but self-contained compiler.
 - functions, tables, and the standard library
 - coroutines, and the Go-style `goroutine`/`chan` sugar
 - universal-syntax aliases: `let`, `fn`, `match`, Python-style
-  `if:` / `while:` colons
+  `if:` / `while:` colons, `fn(x) => expr` lambdas, `:=` short
+  local assign, `elif` alias
 - a web-server module (`web.listen` / `web.stop` / `web.serve`) that
   binds a loopback port and serves HTTP without extra threads
 - AI/dev-tool and fast-numeric primitives (`ai.tensor`, `ai.matmul`,
@@ -164,9 +165,13 @@ end)
 
 `string`, `table`, `math`, `os`, `io`, `coroutine`, `utf8`, `debug`,
 plus the PFK 2.0 additive modules `coro` (channels + `go`), `web`
-(HTTP), and `ai` (tensors/ML). Table-field calls through them are
-accepted and threaded through the VM but not yet covered by asserted
-unit tests — treat as experimental.
+(HTTP), and `ai` (tensors/ML).  Extended stdlib: `string.reverse`,
+`string.trim`, `string.startswith`, `string.endswith`, `table.pack`,
+`table.has`, `table.clear`, `math.deg`, `math.rad`, `math.clamp`,
+`math.tau`, `utf8.char`, plus top-level aliases `abs`/`deg`/`rad`/
+`clamp`.  Table-field calls through them are accepted and threaded
+through the VM but not yet covered by asserted unit tests — treat as
+experimental.
 
 ## Embedding in C
 

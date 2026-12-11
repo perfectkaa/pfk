@@ -347,7 +347,54 @@ static void emit_store_name(Compiler *c, const char *name, int src) {
 
 /* callpc1: (index of the OP_CALL that produced this value) + 1, or 0.
  * Lets multi-assignment widen a trailing call to several results. */
-typedef struct { int reg; int callpc1; } ExprResult;
+/* `(ExprResult){reg, 0}` literals intentionally zero the fold fields. */
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+typedef struct {
+  int reg; int callpc1;
+  /* BRRR constant folding: set when this value is a numeric literal
+   * whose OP_LOADK sits at code index kpc (kpc+1 so 0 = "not const"). */
+  int kpc1; double kval;
+} ExprResult;
+
+/* Fold `l op r` when both are numeric literals whose LOADKs are the two
+ * most recent instructions (nothing else can reference them: they are
+ * fresh temps with no jump target between).  Returns 1 and fills *out. */
+static int kfold_ok(CodeGen *cg, ExprResult e, int want_pc) {
+  /* Guard against stale kpc1 when a wrapper (and/or/parens) moved the
+   * value elsewhere: the LOADK must be exactly where we expect AND
+   * still target e.reg. */
+  if (!e.kpc1 || e.kpc1 - 1 != want_pc || want_pc < 0) return 0;
+  Bytecode i = cg->data[want_pc];
+  return OP_GET_OPCODE(i) == OP_LOADK && OP_GET_A(i) == e.reg;
+}
+static int kfold(CodeGen *cg, int *freereg, ExprResult l, ExprResult r,
+                 int opc, ExprResult *out) {
+  if (!kfold_ok(cg, l, cg->size - 2) || !kfold_ok(cg, r, cg->size - 1))
+    return 0;
+  double a = l.kval, b = r.kval, v;
+  switch (opc) {
+    case OP_ADD: v = a + b; break;
+    case OP_SUB: v = a - b; break;
+    case OP_MUL: v = a * b; break;
+    case OP_DIV: if (b == 0) return 0; v = a / b; break;
+    case OP_MOD: {
+      if (b == 0) return 0;
+      v = fmod(a, b);
+      if (v != 0 && ((v < 0) != (b < 0))) v += b;
+      break;
+    }
+    case OP_POW: v = (b == 2.0) ? a * a : pow(a, b); break;
+    default: return 0;
+  }
+  if (!isfinite(v)) return 0;
+  cg->size -= 2;                       /* drop both LOADKs */
+  int reg = l.reg;                     /* reuse left's (lower) temp */
+  *freereg = reg + 1 > *freereg ? reg + 1 : *freereg;
+  int pc = cg->size;
+  cg_emit(cg, MAKE_ABx(OP_LOADK, reg, cg_const_num(cg, v)));
+  out->reg = reg; out->callpc1 = 0; out->kpc1 = pc + 1; out->kval = v;
+  return 1;
+}
 
 /* Re-encode an OP_CALL to request `nres` results. */
 static void patch_call_nres(CodeGen *cg, int pc, int nres) {
@@ -363,6 +410,7 @@ static ExprResult parse_suffixed_atom(Compiler *c);
 static ExprResult parse_primary(Compiler *c);
 static ExprResult parse_match(Compiler *c);
 static int parse_function_expr(Compiler *c);
+static int parse_function_expr_lambda(Compiler *c);
 static ExprResult parse_power(Compiler *c);
 static ExprResult parse_unary(Compiler *c);
 static ExprResult parse_muldiv(Compiler *c);
@@ -505,11 +553,12 @@ static ExprResult parse_addsub(Compiler *c) {
     advance(c);
     ExprResult right = parse_muldiv(c);
     int opc = (op == LOP_ADD) ? OP_ADD : OP_SUB;
+    if (kfold(cg, &c->freereg, left, right, opc, &left)) continue;
     int reg = fresh_reg(c);
     if (right.reg != reg)
       cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
     cg_emit(cg, MAKE_ABC(opc, reg, left.reg, reg));
-    left.reg = reg;
+    left.reg = reg; left.kpc1 = 0;
   }
   return left;
 }
@@ -538,7 +587,7 @@ static ExprResult parse_muldiv(Compiler *c) {
       cg_emit(cg, MAKE_ABC(OP_SUB, rm, ra, rm));
       cg_emit(cg, MAKE_ABC(OP_DIV, rm, rm, rb));
       left.reg = rm;
-      left.callpc1 = 0;
+      left.callpc1 = 0; left.kpc1 = 0;
       continue;
     }
     ExprResult right = parse_unary(c);
@@ -549,11 +598,12 @@ static ExprResult parse_muldiv(Compiler *c) {
       case LOP_MOD: opc = OP_MOD; break;
       default: opc = OP_ADD;
     }
+    if (kfold(cg, &c->freereg, left, right, opc, &left)) continue;
     int reg = fresh_reg(c);
     if (right.reg != reg)
       cg_emit(cg, MAKE_ABC(OP_MOVE, reg, right.reg, 0));
     cg_emit(cg, MAKE_ABC(opc, reg, left.reg, reg));
-    left.reg = reg;
+    left.reg = reg; left.kpc1 = 0;
   }
   return left;
 }
@@ -571,6 +621,12 @@ static ExprResult parse_unary(Compiler *c) {
   if (t.kind == T_OP && t.op == LOP_SUB) {
     advance(c);
     ExprResult e = parse_unary(c);
+    /* BRRR: fold `-<literal>` into a single LOADK. */
+    if (kfold_ok(cg, e, cg->size - 1)) {
+      double v = -e.kval;
+      cg->data[cg->size - 1] = MAKE_ABx(OP_LOADK, e.reg, cg_const_num(cg, v));
+      return (ExprResult){e.reg, 0, e.kpc1, v};
+    }
     int reg = fresh_reg(c);
     cg_emit(cg, MAKE_ABC(OP_UNM, reg, e.reg, 0));
     return (ExprResult){reg, 0};
@@ -591,11 +647,12 @@ static ExprResult parse_power(Compiler *c) {
   if (peek(c).kind == T_OP && peek(c).op == LOP_POW) {
     advance(c);
     ExprResult exp = parse_unary(c);   /* right-associative, binds tighter */
+    if (kfold(cg, &c->freereg, base, exp, OP_POW, &base)) return base;
     int reg = fresh_reg(c);
     if (exp.reg != reg)
       cg_emit(cg, MAKE_ABC(OP_MOVE, reg, exp.reg, 0));
     cg_emit(cg, MAKE_ABC(OP_POW, reg, base.reg, reg));
-    base.reg = reg;
+    base.reg = reg; base.kpc1 = 0;
   }
   return base;
 }
@@ -610,8 +667,9 @@ static ExprResult parse_primary(Compiler *c) {
       advance(c);
       int reg = fresh_reg(c);
       int ci = cg_const_num(cg, t.num);
+      int pc = cg->size;
       cg_emit(cg, MAKE_ABx(OP_LOADK, reg, ci));
-      return (ExprResult){reg, 0};
+      return (ExprResult){reg, 0, pc + 1, t.num};
     }
     case T_TRUE: {
       advance(c);
@@ -649,6 +707,12 @@ static ExprResult parse_primary(Compiler *c) {
     case T_FUNCTION: {
       advance(c);
       int reg = parse_function_expr(c);
+      return (ExprResult){reg, 0};
+    }
+    case T_FN: {
+      /* BRRR sugar: `fn(a,b) => a+b` / `fn(a) -> a*2` lambda. */
+      advance(c);
+      int reg = parse_function_expr_lambda(c);
       return (ExprResult){reg, 0};
     }
     default: break;
@@ -1076,6 +1140,66 @@ static int parse_function_expr(Compiler *c) {
   cg_emit(cg, MAKE_ABx(OP_CLOSURE, reg, idx));
   return reg;
 }
+/* BRRR: `fn (params) => expr` / `fn (params) -> expr` lambda.
+ * Already past the `fn` keyword. */
+static int parse_function_expr_lambda(Compiler *c) {
+  CodeGen *cg = &c->cg;
+  char *params[32]; int nparams=0;
+  if (match_op(c, LOP_LPAREN)) {
+    while (!match_op(c, LOP_RPAREN)) {
+      Token pk = peek(c);
+      if (pk.kind != T_NAME || !pk.name) break;
+      advance(c);
+      if (nparams<32) params[nparams++] = pk.name;
+      if (!match_op(c, LOP_COMMA)) break;
+    }
+    match_op(c, LOP_RPAREN);
+  } else if (peek(c).kind == T_NAME) {
+    Token pk = peek(c); advance(c);
+    if (nparams<32) params[nparams++] = pk.name;
+  }
+  if (!match_op(c, LOP_ARROW) && !match_op(c, LOP_ARRR)) {
+    /* not a lambda arrow: fall back to normal fn body */
+    return parse_function_expr(c);
+  }
+  Compiler inner;
+  memset(&inner,0,sizeof(inner));
+  inner.L=c->L; inner.lx=c->lx;
+  inner.buf[0]=c->buf[0]; inner.buf[1]=c->buf[1]; inner.has=c->has;
+  inner.outer=c;
+  cg_init(&inner.cg);
+  inner.stop2=-1; inner.stop3=-1;
+  inner.nlocals=1;
+  push_scope(&inner);
+  inner.stack[inner.nscope-1].nextreg=1;
+  inner.freereg=1;
+  for(int i=0;i<nparams;i++){
+    int r=inner.nlocals++;
+    if(inner.freereg<r+1) inner.freereg=r+1;
+    inner.stack[inner.nscope-1].nextreg=r+1;
+    declare_local(&inner, params[i], r);
+    inner.numparams++;
+  }
+  ExprResult e = parse_expr(&inner);
+  cg_emit(&inner.cg, MAKE_ABC(OP_RETURN, e.reg, 1, 0));
+  Proto *child = (Proto *)calloc(1,sizeof(Proto));
+  child->name = "<lambda>";
+  child->code = inner.cg.data;
+  child->ncode = inner.cg.size;
+  child->k = inner.cg.consts;
+  child->nconst = inner.cg.nconsts;
+  child->numparams = inner.numparams;
+  child->protos = inner.protos;
+  child->nprotos = inner.nprotos;
+  child->nupvals = inner.nup;
+  child->up_instack = inner.upinst;
+  child->up_idx = inner.upidx;
+  int idx = add_proto(c, child);
+  int reg = fresh_reg(c);
+  cg_emit(cg, MAKE_ABx(OP_CLOSURE, reg, idx));
+  c->lx=inner.lx; c->buf[0]=inner.buf[0]; c->buf[1]=inner.buf[1]; c->has=inner.has;
+  return reg;
+}
 
 /* Universal-mode helpers (see the comment above the declarations). */
 static int accept_colon_or_then(Compiler *c) {
@@ -1353,6 +1477,23 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
      * high-water, so recycling never touches them. */
     recycle_temps(c);
 
+    /* BRRR sugar: `name := expr` — short local assign (Rust/JS-style).
+     * Desugars to `local name = expr`.  Only legal at statement start
+     * when `name` is not already a local in the current scope. */
+    {
+      Token nm0 = peek(c);
+      if (nm0.kind == T_NAME && nm0.name &&
+          peek2(c).kind == T_OP && peek2(c).op == LOP_SAYEQ) {
+        advance(c); advance(c);  /* consume name + := */
+        int lr = c->nlocals++;
+        if (c->freereg < lr + 1) c->freereg = lr + 1;
+        ExprResult e = parse_expr(c);
+        if (e.reg != lr) cg_emit(cg, MAKE_ABC(OP_MOVE, lr, e.reg, 0));
+        declare_local(c, nm0.name, lr);
+        match_op(c, LOP_SEMI);
+        continue;
+      }
+    }
     if (match(c, T_LOCAL)) {
       /* `local function name(...)`: declare FIRST so the body can call
        * itself recursively (the name resolves as an upvalue). */

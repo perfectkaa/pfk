@@ -384,6 +384,39 @@ static int s_gsub(lua_State *L) {
 }
 
 /* register */
+
+/* BRRR: extra string builtins */
+static int s_reverse(lua_State *L){
+ TValue v=stack(L)[0]; int n0=top(L); top(L)=0;
+ if(n0<1||v.tag!=LUA_TSTRING){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+ const char *d=v.u.s->data; int n=(int)v.u.s->len;
+ char *b=malloc(n?n:1); if(!b){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+ for(int i=0;i<n;i++)b[i]=d[n-1-i]; b[n]=0;
+ setstrvalue(stack(L),intern_string(L,b,(unsigned int)n)); free(b); top(L)=1; return 1;
+}
+static int s_trim(lua_State *L){
+ TValue v=stack(L)[0]; int n0=top(L); top(L)=0;
+ if(n0<1||v.tag!=LUA_TSTRING){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+ const char *d=v.u.s->data; int n=(int)v.u.s->len,i=0,j=n-1;
+ while(i<=j&&isspace((unsigned char)d[i]))i++;
+ while(j>=i&&isspace((unsigned char)d[j]))j--;
+ if(i>j){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+ char *b=malloc(j-i+2); if(!b){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+ memcpy(b,d+i,j-i+1); b[j-i+1]=0;
+ setstrvalue(stack(L),intern_string(L,b,(unsigned int)(j-i+1))); free(b); top(L)=1; return 1;
+}
+static int s_startswith(lua_State *L){
+ TValue a=stack(L)[0],b=stack(L)[1]; int n0=top(L); top(L)=0; int ok=0;
+ if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING&&a.u.s->len>=b.u.s->len)
+  ok=memcmp(a.u.s->data,b.u.s->data,b.u.s->len)==0;
+ setbvalue(stack(L),ok); top(L)=1; return 1;
+}
+static int s_endswith(lua_State *L){
+ TValue a=stack(L)[0],b=stack(L)[1]; int n0=top(L); top(L)=0; int ok=0;
+ if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING&&a.u.s->len>=b.u.s->len)
+  ok=memcmp(a.u.s->data+a.u.s->len-b.u.s->len,b.u.s->data,b.u.s->len)==0;
+ setbvalue(stack(L),ok); top(L)=1; return 1;
+}
 void luaopen_string(lua_State *L) {
   T_Table *lib = get_subtable(L, "string");
   set_cfunc_in_table(L, lib, "len", s_len);
@@ -396,4 +429,8 @@ void luaopen_string(lua_State *L) {
   set_cfunc_in_table(L, lib, "find", s_find);
   set_cfunc_in_table(L, lib, "format", s_format);
   set_cfunc_in_table(L, lib, "gsub", s_gsub);
+  set_cfunc_in_table(L, lib, "reverse", s_reverse);
+  set_cfunc_in_table(L, lib, "trim", s_trim);
+  set_cfunc_in_table(L, lib, "startswith", s_startswith);
+  set_cfunc_in_table(L, lib, "endswith", s_endswith);
 }

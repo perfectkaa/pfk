@@ -53,6 +53,8 @@ typedef enum {
 #define LOP_LEQ    1015
 #define LOP_GEQ    1016
 #define LOP_ARROW  1017  /* '=>' Rust-style match arm / lambda sugar */
+#define LOP_ARRR  1018  /* '->' C-style lambda arrow alias */
+#define LOP_SAYEQ 1019  /* ':=' Rust/JS local short assign */
 
 typedef struct {
   TokKind kind;

@@ -153,7 +153,7 @@ int lua_next(lua_State *L, int index) {
   TValue key = *(stack(L) + top(L));
   if (!t) return 0;
 
-  pthread_mutex_lock(&pfk_shared_state_lock);
+  PFK_LOCK();
   int pos;                                 /* next position to examine */
   if (key.tag == LUA_TNIL) {
     pos = 0;
@@ -165,7 +165,7 @@ int lua_next(lua_State *L, int index) {
       int found = -1;
       for (int j = 0; j < t->nhsize; j++)
         if (values_equal(&t->hash[j].key, &key)) { found = j; break; }
-      if (found < 0) { pthread_mutex_unlock(&pfk_shared_state_lock); return 0; }
+      if (found < 0) { PFK_UNLOCK(); return 0; }
       pos = t->nasize + found + 1;
     }
   }
@@ -189,7 +189,7 @@ int lua_next(lua_State *L, int index) {
       }
     }
   }
-  pthread_mutex_unlock(&pfk_shared_state_lock);
+  PFK_UNLOCK();
   if (!ok) return 0;
   if (!ensure_stack(L, top(L) + 3)) return 0;
   *(stack(L) + top(L) + 1) = rk;

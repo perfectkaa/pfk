@@ -180,6 +180,17 @@ static int m_randomseed(lua_State *L) {
   return 0;
 }
 
+
+int m_deg(lua_State *L){double v=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;top(L)=0;setnvalue(stack(L),v*180.0/M_PI);top(L)=1;return 1;}
+int m_rad(lua_State *L){double v=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;top(L)=0;setnvalue(stack(L),v*M_PI/180.0);top(L)=1;return 1;}
+int m_clamp(lua_State *L){
+ double v=(top(L)>=1&&stack(L)[0].tag==LUA_TNUMBER)?stack(L)[0].u.n:0;
+ double lo=(top(L)>=2&&stack(L)[1].tag==LUA_TNUMBER)?stack(L)[1].u.n:(-1e30);
+ double hi=(top(L)>=3&&stack(L)[2].tag==LUA_TNUMBER)?stack(L)[2].u.n:(1e30);
+ if(v<lo)v=lo; if(v>hi)v=hi;
+ top(L)=0; setnvalue(stack(L),v); top(L)=1; return 1;
+}
+static int m_sin_r(lua_State *L){double v=(top(L)>=1&&stack(L)->tag==LUA_TNUMBER)?stack(L)->u.n:0;top(L)=0;setnvalue(stack(L),sin(v));top(L)=1;return 1;}
 void luaopen_math(lua_State *L) {
   T_Table *lib = get_subtable(L, "math");
   set_cfunc_in_table(L, lib, "abs", m_abs);
@@ -203,7 +214,11 @@ void luaopen_math(lua_State *L) {
   set_cfunc_in_table(L, lib, "min", m_min);
   set_cfunc_in_table(L, lib, "random", m_random);
   set_cfunc_in_table(L, lib, "randomseed", m_randomseed);
+  set_cfunc_in_table(L, lib, "deg", m_deg);
+  set_cfunc_in_table(L, lib, "rad", m_rad);
+  set_cfunc_in_table(L, lib, "clamp", m_clamp);
   set_num_in_table(L, lib, "pi", M_PI);
   set_num_in_table(L, lib, "huge", INFINITY);
   set_num_in_table(L, lib, "inf", INFINITY);
+  set_num_in_table(L, lib, "tau", 2*M_PI);
 }

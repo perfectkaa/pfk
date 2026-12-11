@@ -1,0 +1,13 @@
+local sq = fn(x) => x * x
+print("sq", sq(7))
+local add = fn(a, b) => a + b
+print("add", add(3, 4))
+local tri = fn(x) -> x * x * x
+print("tri", tri(2))
+x := 10
+print("say", x)
+local fn2 = fn(a, b) => a * b
+print("fn2", fn2(6, 7))
+local chain = fn(x) => x + 1
+print("chain", chain(9))
+print("ALL SYNTAX SUGAR OK")

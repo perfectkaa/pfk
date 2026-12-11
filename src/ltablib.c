@@ -183,10 +183,62 @@ static int t_sort(lua_State *L) {
   return 0;
 }
 
+
+/* BRRR: extra table builtins */
+static int t_pack(lua_State *L){
+ int n0=top(L);
+ T_Table *tb=(T_Table*)malloc(sizeof(T_Table));
+ memset(tb,0,sizeof(*tb));
+ tb->array=(TValue*)calloc(1,sizeof(TValue)); setnilvalue(&tb->array[0]);
+ tb->nasize=0;
+ tb->hash=(T_Node*)calloc(8,sizeof(T_Node)); tb->nhsize=8;
+ tb->metatable=NULL;
+ for(int i=0;i<n0;i++){
+   int ns=1; while(ns<i+1)ns*=2;
+   if(ns>tb->nasize){
+     tb->array=(TValue*)realloc(tb->array,sizeof(TValue)*ns);
+     for(int k=tb->nasize;k<ns;k++)setnilvalue(&tb->array[k]);
+     tb->nasize=ns;
+   }
+   tb->array[i]=stack(L)[i];
+ }
+ TValue nk,nv,ks,kv;
+ T_String *ns_=intern_string(L,"n",(unsigned int)1);
+ T_String *pk_=intern_string(L,"pk",(unsigned int)2);
+ setstrvalue(&nk,ns_); setnvalue(&nv,(lua_Number)n0);
+ setstrvalue(&ks,pk_); settabvalue(&kv,tb);
+ int j=0; for(;j<tb->nhsize;j++) if(tb->hash[j].key.tag==LUA_TSTRING&&tb->hash[j].key.u.s==ns_){tb->hash[j].val=nv;break;}
+ if(j>=tb->nhsize){j=n0&7;for(int t2=0;t2<8;t2++){j&=tb->nhsize-1;if(tb->hash[j].key.tag==LUA_TNIL||tb->hash[j].key.u.s==ns_)break;}if(tb->hash[j].key.tag==LUA_TNIL||tb->hash[j].key.u.s==ns_){tb->hash[j].key=nk;tb->hash[j].val=nv;}}
+ j=0; for(;j<tb->nhsize;j++) if(tb->hash[j].key.tag==LUA_TSTRING&&tb->hash[j].key.u.s==pk_){tb->hash[j].val=kv;break;}
+ if(j>=tb->nhsize){j=(n0+1)&7;for(int t2=0;t2<8;t2++){j&=tb->nhsize-1;if(tb->hash[j].key.tag==LUA_TNIL||tb->hash[j].key.u.s==pk_)break;}if(tb->hash[j].key.tag==LUA_TNIL||tb->hash[j].key.u.s==pk_){tb->hash[j].key=ks;tb->hash[j].val=kv;}}
+ top(L)=0; settabvalue(stack(L),tb); top(L)=1; return 1;
+}
+static int t_has(lua_State *L){
+ TValue t=stack(L)[0],v=stack(L)[1]; int n0=top(L); top(L)=0;
+ int ok=0;
+ if(n0>=2&&t.tag==LUA_TTABLE){
+  TValue out;
+  table_get(L,t.u.tab,&v,&out);
+  ok=(out.tag!=LUA_TNIL);
+ }
+ setbvalue(stack(L),ok); top(L)=1; return 1;
+}
+static int t_clear(lua_State *L){
+ TValue t=stack(L)[0];
+ if(t.tag==LUA_TTABLE&&t.u.tab){
+  memset(t.u.tab->array,0,sizeof(TValue)*t.u.tab->nasize);
+  for(int i=0;i<t.u.tab->nasize;i++)setnilvalue(&t.u.tab->array[i]);
+  for(int i=0;i<t.u.tab->nhsize;i++){setnilvalue(&t.u.tab->hash[i].key);setnilvalue(&t.u.tab->hash[i].val);}
+ }
+ top(L)=0; return 0;
+}
 void luaopen_table(lua_State *L) {
   T_Table *lib = get_subtable(L, "table");
   set_cfunc_in_table(L, lib, "insert", t_insert);
   set_cfunc_in_table(L, lib, "remove", t_remove);
   set_cfunc_in_table(L, lib, "concat", t_concat);
   set_cfunc_in_table(L, lib, "sort", t_sort);
+  set_cfunc_in_table(L, lib, "pack", t_pack);
+  set_cfunc_in_table(L, lib, "has", t_has);
+  set_cfunc_in_table(L, lib, "clear", t_clear);
 }
