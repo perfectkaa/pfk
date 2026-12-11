@@ -1188,8 +1188,10 @@ static int s_decrypt(lua_State *L) {
  * Wrong key or tampered ciphertext -> nil, "wrong key or corrupted data"
  * (never garbage plaintext). NOTE: deterministic (same key+plaintext ->
  * same ciphertext); this is an obfuscation helper, not AEAD. */
-#define PFK_CIPHER_MAGIC "PFK1"
-#define PFK_CIPHER_HDR 20
+#define PFK_CIPHER_MAGIC "\x89PFK2"
+#define PFK_CIPHER_HDR 21
+#define PFK_LEGACY_MAGIC "PFK1"
+#define PFK_LEGACY_HDR 20
 
 static int pfk_is_ws(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
@@ -1258,9 +1260,9 @@ static unsigned char *cipher_encrypt_buf(const unsigned char *key, size_t klen,
   cipher_tag(key, klen, nonce, cipher, plen, tag);
   size_t rawlen = PFK_CIPHER_HDR + plen;
   unsigned char *raw = (unsigned char *)malloc(rawlen ? rawlen : 1);
-  memcpy(raw, PFK_CIPHER_MAGIC, 4);
-  memcpy(raw + 4, nonce, 8);
-  memcpy(raw + 12, tag, 8);
+  memcpy(raw, PFK_CIPHER_MAGIC, 5);
+  memcpy(raw + 5, nonce, 8);
+  memcpy(raw + 13, tag, 8);
   if (plen) memcpy(raw + PFK_CIPHER_HDR, cipher, plen);
   free(cipher);
   *outlen = rawlen;
@@ -1271,12 +1273,13 @@ static unsigned char *cipher_encrypt_buf(const unsigned char *key, size_t klen,
 static unsigned char *cipher_decrypt_buf(const unsigned char *key, size_t klen,
                                          const unsigned char *raw, size_t rlen,
                                          size_t *outlen) {
-  if (rlen < PFK_CIPHER_HDR || memcmp(raw, PFK_CIPHER_MAGIC, 4) != 0)
-    return NULL;
-  const unsigned char *nonce = raw + 4;
-  const unsigned char *tag = raw + 12;
-  const unsigned char *cipher = raw + PFK_CIPHER_HDR;
-  size_t clen = rlen - PFK_CIPHER_HDR;
+  const unsigned char *nonce=NULL,*tag=NULL,*cipher=NULL; size_t hdr=0;
+  if (rlen>=PFK_CIPHER_HDR && !memcmp(raw,PFK_CIPHER_MAGIC,5)) {
+    nonce=raw+5; tag=raw+13; cipher=raw+PFK_CIPHER_HDR; hdr=PFK_CIPHER_HDR;
+  } else if (rlen>=PFK_LEGACY_HDR && !memcmp(raw,PFK_LEGACY_MAGIC,4)) {
+    nonce=raw+4; tag=raw+12; cipher=raw+PFK_LEGACY_HDR; hdr=PFK_LEGACY_HDR;
+  } else return NULL;
+  size_t clen = rlen - hdr;
   unsigned char want[8];
   cipher_tag(key, klen, nonce, cipher, clen, want);
   unsigned char diff = 0;
@@ -1302,9 +1305,10 @@ static unsigned char *cipher_b64_decode(const char *text, size_t tlen,
 }
 
 static int cipher_text_has_magic(const char *text, size_t tlen) {
+  if (tlen>=PFK_CIPHER_HDR && !memcmp(text,PFK_CIPHER_MAGIC,5)) return 1;
   size_t rlen = 0;
   unsigned char *raw = cipher_b64_decode(text, tlen, &rlen);
-  int ok = (rlen >= PFK_CIPHER_HDR && memcmp(raw, PFK_CIPHER_MAGIC, 4) == 0);
+  int ok = (rlen >= PFK_CIPHER_HDR && memcmp(raw, PFK_LEGACY_MAGIC, 4) == 0);
   free(raw);
   return ok;
 }
@@ -1312,6 +1316,8 @@ static int cipher_text_has_magic(const char *text, size_t tlen) {
 static unsigned char *cipher_decrypt_text(const unsigned char *key, size_t klen,
                                           const char *text, size_t tlen,
                                           size_t *outlen) {
+  if (tlen>=PFK_CIPHER_HDR && !memcmp(text,PFK_CIPHER_MAGIC,5))
+    return cipher_decrypt_buf(key,klen,(const unsigned char*)text,tlen,outlen);
   size_t rlen = 0;
   unsigned char *raw = cipher_b64_decode(text, tlen, &rlen);
   unsigned char *plain = cipher_decrypt_buf(key, klen, raw, rlen, outlen);
@@ -1361,7 +1367,7 @@ static void cipher_get_key(TValue *arg1, int n0,
   }
 }
 
-/* Encrypt(str [, key]) -> base64 ciphertext | nil,msg */
+/* Encrypt(str [, key]) -> raw binary v2 ciphertext | nil,msg */
 static int c_encrypt_fn(lua_State *L) {
   int n0 = top(L);
   TValue a0, a1;
@@ -1378,11 +1384,8 @@ static int c_encrypt_fn(lua_State *L) {
   size_t rawlen = 0;
   unsigned char *raw = cipher_encrypt_buf(
       keyd, keylen, (const unsigned char *)a0.u.s->data, a0.u.s->len, &rawlen);
-  char *b64 = (char *)malloc(rawlen * 4 / 3 + 8);
-  b64_encode(raw, rawlen, b64);
-  int r = cipher_push_str(L, b64, strlen(b64));
+  int r = cipher_push_str(L, (const char *)raw, rawlen);
   free(raw);
-  free(b64);
   return r;
 }
 
@@ -1410,7 +1413,7 @@ static int c_decrypt_fn(lua_State *L) {
   return r;
 }
 
-/* EncryptFile(path [, key]) -> base64 ciphertext of file contents | nil,msg */
+/* EncryptFile(path [, key]) -> raw binary v2 ciphertext of file | nil,msg */
 static int c_encrypt_file_fn(lua_State *L) {
   int n0 = top(L);
   TValue a0, a1;
@@ -1434,11 +1437,8 @@ static int c_encrypt_file_fn(lua_State *L) {
   size_t rawlen = 0;
   unsigned char *raw = cipher_encrypt_buf(keyd, keylen, data, flen, &rawlen);
   free(data);
-  char *b64 = (char *)malloc(rawlen * 4 / 3 + 8);
-  b64_encode(raw, rawlen, b64);
-  int r = cipher_push_str(L, b64, strlen(b64));
+  int r = cipher_push_str(L, (const char *)raw, rawlen);
   free(raw);
-  free(b64);
   return r;
 }
 
