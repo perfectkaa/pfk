@@ -110,3 +110,16 @@ Public API: `include/lua.h`. Two layers:
    `pfk_call_string`, `pfk_register_cfunction`, `pfk_dofile`).
 
 See `docs/EMBED.md` for examples.
+
+## Examples Directory
+
+The `examples/` folder contains runnable PFK scripts:
+
+- `web_scraper.pfk` — HTML table parsing with string builtins
+- `json_config_loader.pfk` — JSON parse + schema validation + `os.sleep_ms`
+- `matrix_ops.pfk` — 3x3 matrix multiply, transpose, determinant, trace, pretty-print
+- `coroutine_pipeline.pfk` — producer/consumer with coroutines
+- `cli_todo_app.pfk` — in-memory todo CRUD + aggregation
+- `data_pipeline.pfk` — CSV parsing, sorting, `math.lerp/dist/sign/round/clamp`
+
+Run: `./pfk examples/<script>.pfk`

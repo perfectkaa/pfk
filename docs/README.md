@@ -218,6 +218,24 @@ Register your own C function with `pfk_register_cfunction(L, "add", my_add);`
 - **Contributors** → [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - **Performance work in progress** → [`OPTIMIZE.md`](OPTIMIZE.md)
 
+## Examples Directory
+
+The `examples/` folder contains runnable PFK scripts demonstrating builtins and patterns:
+
+| Script | Purpose |
+|--------|---------|
+| `web_scraper.pfk` | Fetch HTML fixture, parse table rows using string builtins |
+| `json_config_loader.pfk` | Parse flat JSON, validate schema, report errors with `os.sleep_ms` |
+| `matrix_ops.pfk` | Dense matrix algebra: multiply, transpose, determinant 3x3 trace pretty-printed output |
+| `coroutine_pipeline.pfk` | Producer-consumer pipelines with coroutines and channel-style patterns |
+| `cli_todo_app.pfk` | In-memory todo list CRUD aggregation summary stats |
+| `data_pipeline.pfk` | CSV parsing aggregation sorting lerping clamping distance math |
+
+Run any example:
+```bash
+./pfk examples/<script>.pfk
+```
+
 ## Speed notes
 
 - Bytecode VM; constant folding at compile time (literal `+ - * / % ^` chains

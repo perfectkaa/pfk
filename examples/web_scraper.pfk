@@ -18,3 +18,43 @@ print('math.sign:',math.sign(-42))
 print('math.round pi:',math.round(3.14159,4))
 os.sleep_ms(1) print('sleep_ms ok')
 print("OK")
+-- Extended web scraper: CSS-like selector simulation, link extraction, stats
+local function extract_links(html)
+  local links={}
+  local pattern='<a%s+href=["\']([^"\']+)["\']'
+  local i=1
+  while i<=#html do
+    local start,_,href=string.find(html, pattern, i)
+    if start then table.insert(links,href); i=start+#href+1 else break end
+  end
+  return links
+end
+local function count_words(s)
+  local words=string.split(s,"%s+")
+  local count=0; for _,w in ipairs(words) do if #w>0 then count=count+1 end end
+  return count
+end
+local function simulate_css_select(html,tag)
+  local results={}
+  local open_tag="<"..tag..">"
+  local close_tag="</"..tag..">"
+  local i=1
+  while i<=#html do
+    local start=string.find(html,open_tag,i,true)
+    if start then
+      local content_start=start+#open_tag; local content_end=string.find(html,close_tag,content_start,true); 
+      if content_end then table.insert(results,string.sub(html,content_start,content_end-1)); i=content_end+#close_tag else break end; 
+    else break end; 
+  end; 
+return results; 
+end; 
+local function html_stats(html) 
+return { lines=#string.split(html,"\n"), chars=#html, words=count_words(strip_tags(html)), tags=(select(2,string.gsub(html,"<[%w/]+>",""))), }; 
+end; 
+print("Extended scraper demo"); 
+local fixture=[[ <div class="page"> <h1>Products</h1> <table> <tr><td>Widget</td><td>$9.99</td></tr> <tr><td>Gadget</td><td>$19.99</td></tr> <tr><td>Gizmo</td><td>$29.99</td></tr> </table> <p>Find more at <a href="/catalog">/catalog</a> or <a href="https://example.com">example.com</a></p> </div> ]]; 
+print("Fixture lines:",html_stats(fixture).lines,"words:",html_stats(fixture).words,"tags:",html_stats(fixture).tags); 
+local rows2=simulate_css_select(fixture,"tr"); print("simulated CSS select found",#rows2,"<tr> blocks"); for idx,content in ipairs(rows2) do print(" tr["..idx.."] length:",#content); end; 
+local links=extract_links(fixture); print("Found",#links,"links:"); for _,l in ipairs(links) do print(" ->",l); end; 
+local cells_all={}; for _,row in ipairs(rows2) do local cells=simulate_css_select(row,"td"); for _,c in ipairs(cells) do table.insert(cells_all,strip_tags(c)) end end; print("All cell texts:",string.join(cells_all,", ")); print("cell count:",#cells_all,"sum price check:",cells_all[2]..cells_all[3]..cells_all[4]); print('contains "Widget":',string.contains(table.concat(cells_all,","),"Widget")); print('find "$19.99":',table.find(cells_all,"$19.99")); print('math.lerp(9.99,29.99,0.5):',math.round(math.lerp(9.99,29.99,0.5),2)); os.sleep_ms(5); print("Extended scraper done OK")
+

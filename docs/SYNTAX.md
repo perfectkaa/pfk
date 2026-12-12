@@ -401,3 +401,15 @@ per-request threads.
 - **Operators**: `+ - * / // % ^ == ~= != < <= > >= .. and or not`
 - **Sugar**: `=>` `->` (lambda arrows) · `:=` (short local assign)
 - **Punctuation**: `( ) { } [ ] , ; : .`
+
+## Examples Directory
+
+See the `examples/` folder for runnable scripts demonstrating language features and builtins:
+
+```bash
+./pfk examples/json_config_loader.pfk
+./pfk examples/data_pipeline.pfk
+./pfk examples/matrix_ops.pfk
+```
+
+Refer to [BUILTINS.md](BUILTINS.md) for the full standard library reference.
