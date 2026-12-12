@@ -2039,22 +2039,31 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
          */
       Token lhs = peek(c);
       if (lhs.kind == T_NAME) {
-        /* Look ahead at the token after the name WITHOUT committing it,
-           using the two-token lookahead ring. */
         int lreg = find_local(c, lhs.name);
         Token aft = peek2(c);
         int is_assign = (aft.kind == T_OP && aft.op == LOP_ASSIGN);
-        int is_dot    = (aft.kind == T_OP && aft.op == LOP_DOT);
-        int is_call   = (aft.kind == T_OP && aft.op == LOP_LPAREN);
+        int is_dot = (aft.kind == T_OP && aft.op == LOP_DOT);
+        int is_call = (aft.kind == T_OP && aft.op == LOP_LPAREN);
+        int is_bracket = (aft.kind == T_OP && aft.op == LOP_LBRACK);
 
-        if (is_assign || is_dot) {
-          advance(c); /* consume the name */
-          if (is_dot) {
-            /* BUGFIX: `a.b = v` and `a.b(args)` statements.  The old code
-             * consumed NAME '.' FIELD, then blindly skipped one token
-             * (assumed '='), evaluated the rest and DISCARDED it — so
-             * field stores never happened and method-call statements
-             * like `ch.send(42)` were silently dropped (no OP_CALL). */
+        if (is_assign || is_dot || is_bracket) {
+          advance(c);
+          if (is_bracket) {
+            int basereg = fresh_reg(c);
+            emit_load_name(c, lhs.name, basereg);
+            advance(c);
+            ExprResult idx = parse_expr(c);
+            match_op(c, LOP_RBRACK);
+            Token nx = peek(c);
+            if (nx.kind == T_OP && nx.op == LOP_ASSIGN) {
+              advance(c);
+              ExprResult v = parse_expr(c);
+              cg_emit(cg, MAKE_ABC(OP_SETTAB, idx.reg, basereg, v.reg));
+            } else {
+              ExprResult e = parse_expr(c);
+              (void)e;
+            }
+          } else if (is_dot) {
             int basereg = fresh_reg(c);
             emit_load_name(c, lhs.name, basereg);
             while (match_op(c, LOP_DOT)) {
@@ -2064,7 +2073,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
               cg_emit(cg, MAKE_ABx(OP_LOADK, keyreg, fci));
               Token nx = peek(c);
               if (nx.kind == T_OP && nx.op == LOP_ASSIGN) {
-                advance(c); /* '=' */
+                advance(c);
                 ExprResult v = parse_expr(c);
                 cg_emit(cg, MAKE_ABC(OP_SETTAB, keyreg, basereg, v.reg));
                 break;
@@ -2073,8 +2082,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
               cg_emit(cg, MAKE_ABC(OP_GETTAB, r, basereg, keyreg));
               basereg = r;
               if (nx.kind == T_OP && nx.op == LOP_LPAREN) {
-                /* call statement on the field: args at r+1.., 0 results */
-                advance(c); /* '(' */
+                advance(c);
                 int fnreg = fresh_reg(c);
                 cg_emit(cg, MAKE_ABC(OP_MOVE, fnreg, r, 0));
                 int narg = 0;
@@ -2082,8 +2090,7 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
                   do {
                     ExprResult a = parse_expr(c);
                     int dest = fnreg + 1 + narg;
-                    if (a.reg != dest)
-                      cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
+                    if (a.reg != dest) cg_emit(cg, MAKE_ABC(OP_MOVE, dest, a.reg, 0));
                     if (c->freereg < dest + 1) c->freereg = dest + 1;
                     narg++;
                   } while (match_op(c, LOP_COMMA));
@@ -2094,23 +2101,17 @@ static ExprResult parse_block(Compiler *c, TokKind until) {
               }
             }
           } else {
-            advance(c); /* consume '=' */
+            advance(c);
             ExprResult v = parse_expr(c);
-            emit_store_name(c, lhs.name, v.reg);   /* local / upvalue / global */
+            emit_store_name(c, lhs.name, v.reg);
           }
         } else if (is_call) {
-          /* Bare function-call statement: the result is discarded, so
-           * request 0 results to avoid the C-call copyback clobbering a
-           * live local register.  Emit it directly (not via parse_expr,
-           * which would request a value). */
           Token fnTok = advance(c);
           parse_call(c, fnTok, 0);
         } else if (lreg >= 0 || resolve_upval(c, lhs.name) >= 0) {
-          /* bare local reference: evaluate as an expression. */
           ExprResult e = parse_expr(c);
           (void)e;
         } else {
-          /* bare global reference as a statement — no-op */
           advance(c);
         }
       } else {

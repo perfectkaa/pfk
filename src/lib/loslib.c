@@ -316,6 +316,13 @@ static int o_now(lua_State *L) {
 }
 
 /* sleep(seconds) — blocks the main thread for `seconds` (float ok). */
+static int o_sleep_ms(lua_State *L) {
+  double ms = (top(L) >= 1 && stack(L)->tag == LUA_TNUMBER) ? stack(L)->u.n : 0;
+  if (ms < 0) ms = 0;
+  if (ms > 0) { struct timespec req; req.tv_sec=(time_t)(ms/1000.0); req.tv_nsec=(long)((ms-(double)req.tv_sec*1000.0)*1e6); nanosleep(&req,NULL); }
+  top(L)=0; return 0;
+}
+
 static int o_sleep(lua_State *L) {
   double secs = (top(L) >= 1 && stack(L)->tag == LUA_TNUMBER) ? stack(L)->u.n : 0;
   if (secs < 0) secs = 0;
@@ -381,6 +388,7 @@ void luaopen_os(lua_State *L) {
   set_cfunc_in_table(L, lib, "exit", o_exit);
   set_cfunc_in_table(L, lib, "now", o_now);
   set_cfunc_in_table(L, lib, "sleep", o_sleep);
+  set_cfunc_in_table(L, lib, "sleep_ms", o_sleep_ms);
   set_cfunc_in_table(L, lib, "hostname", o_hostname);
   set_cfunc_in_table(L, lib, "getcwd", o_getcwd);
 }

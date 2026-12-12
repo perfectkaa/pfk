@@ -1,0 +1,20 @@
+-- web_scraper.pfk
+print("Web Scraper Demo")
+local function strip_tags(s) local out={} local in_tag=false for i=1,#s do local c=string.sub(s,i,i) if c=="<" then in_tag=true elseif c==">" then in_tag=false elseif not in_tag then table.insert(out,c) end end return string.trim(table.concat(out,"")) end
+local function parse_table(html) local rows={} local row_chunks=string.split(html,"</tr>") for r=1,#row_chunks do local chunk=row_chunks[r] if string.contains(chunk,"<tr") then local cells={} local cell_chunks=string.split(chunk,"</td>") for c=1,#cell_chunks do local piece=cell_chunks[c] local lt=string.find(piece,"<td") if lt then local gt=string.find(piece,">",lt) if gt then piece=string.sub(piece,gt+1) end end piece=strip_tags(piece) if #piece>0 then table.insert(cells,piece) end end if #cells>0 then table.insert(rows,cells) end end end return rows end
+print("Target URL: https://httpbin.org/html")
+local html="<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>"
+print("(using embedded HTML fixture)")
+print("HTML length:",#html)
+local rows=parse_table(html) print("Parsed rows:",#rows)
+for i=1,#rows do print("Row",i,":",table.concat(rows[i]," | ")) end
+print('first row cell count:',#rows[1])
+print('find B:',table.find(rows[1],'B'))
+print('contains A:',string.contains(table.concat(rows[1],''),'A'))
+print('join cells:',string.join(rows[1],', '))
+print('math.lerp:',math.lerp(0,10,0.5))
+print('math.dist:',math.dist(0,0,3,4))
+print('math.sign:',math.sign(-42))
+print('math.round pi:',math.round(3.14159,4))
+os.sleep_ms(1) print('sleep_ms ok')
+print("OK")

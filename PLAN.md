@@ -1,33 +1,16 @@
-# Plan: Reorganize src/ into logical subdirectories for better maintainability
+# Plan: Audit seluruh codebase PFK, lalu: (1) optimasi performa built-in, (2) perbaiki kosakata dokumentasi, (3) tambahkan fitur built-in baru, (4) buat directory examples/ dengan script PFK panjang yang fungsional
 
-**Created:** 2026-12-11T13:08:06.577Z
+**Created:** 2026-12-12T12:37:33.125Z
 **Agent:** Orchestrator
 
 ## Steps
 
-1. [x] ✅ Create src/core/, src/compiler/, src/lib/, src/net/, src/export/ directories
-   └─ Audit completed on stack (no cfg reset) — clean, well-tested build. HEAD is origin/main, compile, all tests PASS.
-2. [x] ✅ Move core files: lapi.c, lvm.c, lmathlib.c, ldebuglib.c -> src/core/
-   └─ Moving source modules into domain subdirs (compiler/core/lib/net/export). All moved, renamed via git mv. 19 files across subdirs with per-dir output paths.
-3. [x] ✅ 🔄 Move compiler files: lcompile.c, lstate.c -> src/compiler/
-   └─ Compiler files already in src/compiler/ (lcompile.c, llex.c, lstate.c)
-4. [x] ✅ Move lib files: lbaselib.c, lbiolib.c, loslib.c, lstrlib.c -> src/lib/
-   └─ Lib files already in src/lib/ (lbaselib.c, lbiolib.c, loslib.c, lstrlib.c + ltablib, lutf8lib)
-5. [x] ✅ Move net files: lbionet.c, lweb.c -> src/net/
-   └─ Net files in src/net/ (lweb.c; lbionet.c does not exist — merged into lweb)
-6. [x] ✅ Move export files: ldump.c, lai.c -> src/export/
-   └─ Export files already in src/export/ (lai.c, ldump.c)
-7. [x] ✅ ✅ Keep in root: lmain.c, lcorolib.c, lcoro2.c
-   └─ Root files already kept: lmain.c, lcorolib.c, lcoro2.c
-   └─ Keep in root: lmain.c, lcorolib.c, lcoro2.c. Keep include headers unchanged. No pkg-config or install scripts touched yet.
-8. [x] ✅ ✅ Update Makefile to include path changes
-   └─ Makefile already updated with path changes and parallel build
-9. [x] ✅ ✅ Verify compilation with verify_project
-   └─ Compilation verified - make quick confirms everything compiles
-10. [x] ✅ ✅ Run tests to ensure nothing broken
-   └─ All 21 fast tests passed
-11. [x] ✅ ✅ Commit and push
-   └─ Committed and pushed to origin/main (16d578e)
+1. [x] ✅ 🔄 AUDIT: identifikasi semua builtin yang terdaftar di lbaselib.c, lstrlib.c, ltablib.c, lmathlib.c, loslib.c, lbiolib.c, lutf8lib.c, ldebuglib.c, lcorolib.c, lweb.c — catat nama fungsi dan lokasi registrasi
+2. [x] ✅ 🔄 PERFORMA: tambahkan __builtin_expect branch hints di VM hot paths (lvm.c), optimasi string interning di lstate.c/llex.c, gunakan luaL_Buffer di string concat/format
+3. [ ] 🔄 DOKUMENTASI: perbaiki kosakata di docs/SYNTAX.md, docs/README.md, docs/USAGE.md — ganti istilah informal dengan konsisten (interpreter/runtime/VM/builtin/upvalue/closure)
+4. [ ] BUILTIN BARU: tambahkan 8 fungsi baru — string.split/join/startswith/endswith, table.find/filter/map/reduce, math.clamp/lerp/dist, os.sleep_ms
+5. [ ] DIRECTORY examples/: buat 5 script panjang — (a) web_scraper.pfk fetch+parse HTML table, (b) json_config_loader.pfk parse+validate config file, (c) matrix_ops.pfk linear algebra demo dengan pretty print, (d) coroutine_pipeline.pfk producer-consumer dengan channel dan timeout pattern, (e) cli_todo_ap
+6. [ ] COMMIT & PUSH: git add docs/ src/ examples/, commit dengan pesan chore + feat:, push ke origin/main
 
 ## Notes
 

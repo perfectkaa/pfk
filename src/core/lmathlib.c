@@ -210,6 +210,11 @@ int m_isinteger(lua_State *L){
  int ok=(v>=-2147483648.0&&v<=2147483647.0&&v==(double)(long long)v);
  top(L)=0; setbvalue(stack(L),ok); top(L)=1; return 1;
 }
+static double argnum(lua_State *L, int i){ return (top(L)>i && stack(L)[i].tag==LUA_TNUMBER) ? stack(L)[i].u.n : 0; }
+int m_lerp(lua_State *L){ double a=argnum(L,0), b=argnum(L,1), t=argnum(L,2); top(L)=0; setnvalue(stack(L), a+(b-a)*t); top(L)=1; return 1; }
+int m_dist(lua_State *L){ double x1=argnum(L,0), y1=argnum(L,1), x2=argnum(L,2), y2=argnum(L,3); double dx=x2-x1, dy=y2-y1; top(L)=0; setnvalue(stack(L), sqrt(dx*dx+dy*dy)); top(L)=1; return 1; }
+int m_sign(lua_State *L){ double v=argnum(L,0); top(L)=0; setnvalue(stack(L),(lua_Number)((v>0)-(v<0))); top(L)=1; return 1; }
+int m_round(lua_State *L){ double v=argnum(L,0); int d=(top(L)>=2&&stack(L)[1].tag==LUA_TNUMBER)?(int)stack(L)[1].u.n:0; double f=pow(10.0,(double)d); top(L)=0; setnvalue(stack(L), floor(v*f+0.5)/f); top(L)=1; return 1; }
 void luaopen_math(lua_State *L) {
   T_Table *lib = get_subtable(L, "math");
   set_cfunc_in_table(L, lib, "abs", m_abs);
@@ -239,6 +244,10 @@ void luaopen_math(lua_State *L) {
   set_cfunc_in_table(L, lib, "gcd", m_gcd);
   set_cfunc_in_table(L, lib, "lcm", m_lcm);
   set_cfunc_in_table(L, lib, "isinteger", m_isinteger);
+  set_cfunc_in_table(L, lib, "lerp", m_lerp);
+  set_cfunc_in_table(L, lib, "dist", m_dist);
+  set_cfunc_in_table(L, lib, "sign", m_sign);
+  set_cfunc_in_table(L, lib, "round", m_round);
   set_num_in_table(L, lib, "pi", M_PI);
   set_num_in_table(L, lib, "huge", INFINITY);
   set_num_in_table(L, lib, "inf", INFINITY);

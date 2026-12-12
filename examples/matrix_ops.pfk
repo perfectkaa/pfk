@@ -1,0 +1,20 @@
+-- matrix_ops.pfk -- dense linear algebra in PFK
+-- Run: ./pfk examples/matrix_ops.pfk
+local function make3(a,b,c,d,e,f,g,h,i9)
+  local m={}
+  local r1={} table.insert(r1,a) table.insert(r1,b) table.insert(r1,c) table.insert(m,r1)
+  local r2={} table.insert(r2,d) table.insert(r2,e) table.insert(r2,f) table.insert(m,r2)
+  local r3={} table.insert(r3,g) table.insert(r3,h) table.insert(r3,i9) table.insert(m,r3)
+  return m end
+local function transpose(M)
+  local out={} for j=1,3 do local a={} for i=1,3 do table.insert(a,M[i][j]) end table.insert(out,a) end return out end
+local function matmul(A,B)
+  local C={} for i=1,3 do local r={} for j=1,3 do local acc=0 for k=1,3 do acc=acc+A[i][k]*B[k][j] end table.insert(r,acc) end table.insert(C,r) end return C end
+local function det3(M)
+  return M[1][1]*(M[2][2]*M[3][3]-M[2][3]*M[3][2]) - M[1][2]*(M[2][1]*M[3][3]-M[2][3]*M[3][1]) + M[1][3]*(M[2][1]*M[3][2]-M[2][2]*M[3][1]) end
+local function frob(M) local acc=0 for i=1,3 do for j=1,3 do acc=acc+M[i][j]*M[i][j] end end return math.sqrt(acc) end
+local function show(name,M) print(name) for i=1,3 do local p={} for j=1,3 do table.insert(p,string.format("%6.1f",M[i][j])) end print(" ",table.concat(p,"")) end end
+local A=make3(1,2,3,4,5,6,7,8,9)
+local B=make3(2,0,1,1,3,1,0,1,2)
+show("A",A) show("B",B) show("A*B",matmul(A,B)) show("A^T",transpose(A))
+print("det(A)=",det3(A)) print("det(B)=",det3(B)) print("frob(A)=",math.round(frob(A),4)) print("OK")

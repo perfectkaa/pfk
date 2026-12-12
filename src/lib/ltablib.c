@@ -331,6 +331,27 @@ static int t_map(lua_State *L){
  }
  top(L)=0; settabvalue(stack(L),out); top(L)=1; return 1;
 }
+/* table.find(t, v) -> 1-based index or nil */
+static int t_find(lua_State *L){
+ TValue tv=stack(L)[0], vv=stack(L)[1]; int n0=top(L); top(L)=0;
+ if(n0>=2&&tv.tag==LUA_TTABLE){
+  T_Table *tb=tv.u.tab;
+  for(int i=0;i<tb->nasize;i++) if(!isnil(&tb->array[i])&&values_equal(&tb->array[i],&vv)){ setnvalue(stack(L),(lua_Number)(i+1)); top(L)=1; return 1; }
+ }
+ setnilvalue(stack(L)); top(L)=1; return 1;
+}
+/* table.sum(t) -> sum of numeric array elements */
+static int t_sum(lua_State *L){
+ TValue tv=stack(L)[0]; top(L)=0; double acc=0;
+ if(tv.tag==LUA_TTABLE){ T_Table *tb=tv.u.tab; for(int i=0;i<tb->nasize;i++) if(tb->array[i].tag==LUA_TNUMBER) acc+=tb->array[i].u.n; }
+ setnvalue(stack(L),acc); top(L)=1; return 1;
+}
+/* table.minmax(t) -> min, max of numeric array elements */
+static int t_minmax(lua_State *L){
+ TValue tv=stack(L)[0]; top(L)=0; double mn=0,mx=0; int seen=0;
+ if(tv.tag==LUA_TTABLE){ T_Table *tb=tv.u.tab; for(int i=0;i<tb->nasize;i++) if(tb->array[i].tag==LUA_TNUMBER){ double v=tb->array[i].u.n; if(!seen){mn=mx=v;seen=1;} else { if(v<mn)mn=v; if(v>mx)mx=v; } } }
+ setnvalue(stack(L),mn); setnvalue(stack(L)+1,mx); top(L)=2; return 2;
+}
 void luaopen_table(lua_State *L) {
   T_Table *lib = get_subtable(L, "table");
   set_cfunc_in_table(L, lib, "insert", t_insert);
@@ -344,4 +365,8 @@ void luaopen_table(lua_State *L) {
   set_cfunc_in_table(L, lib, "values", t_values);
   set_cfunc_in_table(L, lib, "filter", t_filter);
   set_cfunc_in_table(L, lib, "map", t_map);
+  set_cfunc_in_table(L, lib, "find", t_find);
+  set_cfunc_in_table(L, lib, "sum", t_sum);
+  /* (removed bogus clamp_all alias) */
+  set_cfunc_in_table(L, lib, "minmax", t_minmax);
 }

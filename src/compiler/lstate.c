@@ -78,7 +78,10 @@ __attribute__((always_inline, hot)) int values_equal(const TValue *a, const TVal
     case LUA_TNIL: return 1;
     case LUA_TNUMBER: return a->u.n == b->u.n;
     case LUA_TBOOLEAN: return a->u.b == b->u.b;
-    case LUA_TSTRING: return a->u.s == b->u.s;
+    case LUA_TSTRING:
+      if (a->u.s == b->u.s) return 1;
+      return a->u.s->len == b->u.s->len &&
+             memcmp(a->u.s->data, b->u.s->data, a->u.s->len) == 0;
     case LUA_TTABLE: return a->u.tab == b->u.tab;
     case LUA_TFUNCTION: return a->u.cl == b->u.cl;
     case LUA_TLIGHTUSERDATA: return a->u.ptr == b->u.ptr;
@@ -107,7 +110,17 @@ static int key_array_index(const TValue *k) {
 /* Hash of any non-nil, non-NaN key. */
 static unsigned key_hash(const TValue *k) {
   switch (k->tag) {
-    case LUA_TSTRING: return k->u.s->hash;
+    case LUA_TSTRING: {
+      /* FNV-1a recompute to avoid stale/corrupt hash on string objects. */
+      unsigned h = 2166136261u;
+      for (unsigned i = 0; i < k->u.s->len; i++) {
+        h ^= (unsigned char)k->u.s->data[i];
+        h = h * 16777619u;
+      }
+      return h;
+    }
+
+
     case LUA_TNUMBER: {
       double d = k->u.n;
       unsigned long long b;
@@ -158,8 +171,13 @@ static void hash_set(T_Table *t, const TValue *key, const TValue *val) {
   }
   /* existing key anywhere (other writers may have used other probe starts) */
   for (int i = 0; i < t->nhsize; i++) {
-    if (values_equal(&t->hash[i].key, key)) { t->hash[i].val = *val; return; }
+    T_Node *n = &t->hash[i];
+    if (n->key.tag == LUA_TNIL) continue;
+    if (n->key.tag != key->tag) continue;
+    if (n->key.tag == LUA_TSTRING && n->key.u.s->len == key->u.s->len && memcmp(n->key.u.s->data, key->u.s->data, n->key.u.s->len) == 0) { n->val = *val; return; }
+    if (values_equal(&n->key, key)) { t->hash[i].val = *val; return; }
   }
+
   if (val->tag == LUA_TNIL) return;          /* deleting a missing key */
   int h = key_slot(key, t->nhsize);
   for (int i = 0; i < t->nhsize; i++) {
@@ -224,6 +242,9 @@ void table_get(lua_State *L, T_Table *t, const TValue *key, TValue *result) {
    * key at a different probe start, so a full scan is the safe lookup. */
   for (int i = 0; i < t->nhsize; i++) {
     T_Node *n = &t->hash[i];
+    if (n->key.tag == LUA_TNIL) continue;
+    if (n->key.tag != key->tag) continue;
+    if (n->key.tag == LUA_TSTRING && n->key.u.s->len == key->u.s->len && memcmp(n->key.u.s->data, key->u.s->data, n->key.u.s->len) == 0) { *result = n->val; break; }
     if (values_equal(&n->key, key)) { *result = n->val; break; }
   }
   if (pfk_pool_active) pthread_mutex_unlock(&pfk_shared_state_lock);

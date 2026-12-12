@@ -1,0 +1,226 @@
+-- json_config_loader.pfk
+-- Long functional example: parse a flat JSON object, validate it against a
+-- schema, parse a JSON string array, and demonstrate the newer builtins.
+-- Pure in-memory demo (no file IO) so it runs anywhere ./pfk runs.
+-- Note: this tiny parser uses string.char(34) for the quote character,
+-- because the lexer does not process backslash-escaped quotes in literals.
+
+local Q = string.char(34)
+
+print("=== JSON Config Loader Demo ===")
+
+local function trim(s)
+    if s == nil then return "" end
+    local a = 1
+    local b = string.len(s)
+    while a <= b do
+        local c = string.sub(s, a, a)
+        if c == " " or c == "\t" or c == "\r" or c == "\n" then a = a + 1 else break end
+    end
+    while b >= a do
+        local c = string.sub(s, b, b)
+        if c == " " or c == "\t" or c == "\r" or c == "\n" then b = b - 1 else break end
+    end
+    if a > b then return "" end
+    return string.sub(s, a, b)
+end
+
+local function count_array(t)
+    local n = 0
+    for _, _ in ipairs(t) do n = n + 1 end
+    return n
+end
+
+local function starts_with(s, prefix)
+    if string.len(prefix) > string.len(s) then return false end
+    return string.sub(s, 1, string.len(prefix)) == prefix
+end
+
+local function ends_with(s, suffix)
+    if string.len(suffix) > string.len(s) then return false end
+    local from = string.len(s) - string.len(suffix) + 1
+    return string.sub(s, from, string.len(s)) == suffix
+end
+
+local function index_of(s, needle)
+    local sn = string.len(s)
+    local dn = string.len(needle)
+    if dn == 0 then return 1 end
+    if dn > sn then return 0 end
+    for i = 1, sn - dn + 1 do
+        if string.sub(s, i, i + dn - 1) == needle then return i end
+    end
+    return 0
+end
+
+local function strip_quotes(s)
+    s = trim(s)
+    if string.len(s) >= 2 and starts_with(s, Q) and ends_with(s, Q) then
+        return string.sub(s, 2, string.len(s) - 1)
+    end
+    return s
+end
+
+local function convert_value(raw)
+    local v = trim(raw)
+    if starts_with(v, Q) then return strip_quotes(v) end
+    if v == "true" then return true end
+    if v == "false" then return false end
+    local num = tonumber(v)
+    if num ~= nil then return num end
+    return v
+end
+
+local function parse_flat_object(text)
+    local cfg = {}
+    local t = trim(text)
+    if starts_with(t, "{") then t = string.sub(t, 2, string.len(t)) end
+    if ends_with(t, "}") then t = string.sub(t, 1, string.len(t) - 1) end
+    if trim(t) == "" then return cfg end
+    local entries = string.split(t, ",")
+    for _, entry in ipairs(entries) do
+        local at = index_of(entry, ":")
+        if at > 0 then
+            local key = strip_quotes(string.sub(entry, 1, at - 1))
+            local value = string.sub(entry, at + 1, string.len(entry))
+            cfg[key] = convert_value(value)
+        end
+    end
+    return cfg
+end
+
+local function parse_string_array(text)
+    local out = {}
+    local t = trim(text)
+    if starts_with(t, "[") then t = string.sub(t, 2, string.len(t)) end
+    if ends_with(t, "]") then t = string.sub(t, 1, string.len(t) - 1) end
+    if trim(t) == "" then return out end
+    local items = string.split(t, ",")
+    for _, item in ipairs(items) do
+        table.insert(out, strip_quotes(item))
+    end
+    return out
+end
+
+local function validate_config(cfg, schema)
+    local errors = {}
+    for _, rule in ipairs(schema) do
+        local value = cfg[rule.field]
+        if rule.field == nil then
+            table.insert(errors, "rule without a field name")
+        elseif rule.required and value == nil then
+            table.insert(errors, "missing required field: " .. rule.field)
+        elseif value ~= nil then
+            if rule.kind ~= nil and type(value) ~= rule.kind then
+                table.insert(errors, "field " .. rule.field .. " must be " .. rule.kind .. ", got " .. type(value))
+            end
+            if type(value) == "number" then
+                if rule.min ~= nil and value < rule.min then
+                    table.insert(errors, "field " .. rule.field .. " = " .. tostring(value) .. " is below minimum " .. tostring(rule.min))
+                end
+                if rule.max ~= nil and value > rule.max then
+                    table.insert(errors, "field " .. rule.field .. " = " .. tostring(value) .. " is above maximum " .. tostring(rule.max))
+                end
+            end
+        end
+    end
+    return errors
+end
+
+local function print_config(cfg, keys)
+    for _, key in ipairs(keys) do
+        local value = cfg[key]
+        if value ~= nil then
+            print("  " .. key .. " = " .. tostring(value) .. "  (" .. type(value) .. ")")
+        else
+            print("  " .. key .. " = <missing>")
+        end
+    end
+end
+
+local function report_errors(errors)
+    local n = count_array(errors)
+    if n == 0 then
+        print("Validation passed: all rules satisfied.")
+        return true
+    end
+    print("Validation failed with " .. n .. " error(s):")
+    for _, err in ipairs(errors) do
+        print("  - " .. err)
+    end
+    return false
+end
+
+print("")
+print("-- Demo 1: good config --")
+
+local sample =
+    "{" .. Q .. "host" .. Q .. ": " .. Q .. "localhost" .. Q .. ", " ..
+    Q .. "port" .. Q .. ": 8080, " ..
+    Q .. "debug" .. Q .. ": true, " ..
+    Q .. "workers" .. Q .. ": 4, " ..
+    Q .. "ratio" .. Q .. ": 0.75, " ..
+    Q .. "name" .. Q .. ": " .. Q .. "pfk-app" .. Q .. "}"
+
+print("Input JSON: " .. sample)
+local config = parse_flat_object(sample)
+print("Parsed config:")
+print_config(config, {"host", "port", "debug", "workers", "ratio", "name"})
+
+local schema = {
+    {field = "host", required = true, kind = "string"},
+    {field = "port", required = true, kind = "number", min = 1, max = 65535},
+    {field = "name", required = true, kind = "string"},
+    {field = "workers", required = false, kind = "number", min = 1, max = 256},
+    {field = "debug", required = false, kind = "boolean"},
+}
+report_errors(validate_config(config, schema))
+
+print("")
+print("-- Demo 2: broken config --")
+
+local broken_text =
+    "{" .. Q .. "host" .. Q .. ": 42, " ..
+    Q .. "port" .. Q .. ": 99999, " ..
+    Q .. "debug" .. Q .. ": " .. Q .. "yes" .. Q .. "}"
+local broken = parse_flat_object(broken_text)
+print("Parsed broken config:")
+print_config(broken, {"host", "port", "debug", "name"})
+report_errors(validate_config(broken, schema))
+
+print("")
+print("-- Demo 3: string array --")
+
+local tags = parse_string_array("[" .. Q .. "web" .. Q .. ", " .. Q .. "pfk" .. Q .. ", " .. Q .. "config" .. Q .. ", " .. Q .. "demo" .. Q .. "]")
+print("Tags (" .. count_array(tags) .. "): " .. string.join(tags, ", "))
+print("Position of config: " .. tostring(table.find(tags, "config")))
+
+print("")
+print("-- Demo 4: builtins --")
+
+local line = "host=localhost port=8080 debug=true"
+print("line: " .. line)
+print("words: " .. count_array(string.split(line, " ")))
+print("contains 8080: " .. tostring(string.contains(line, "8080")))
+print("occurrences of o: " .. string.count(line, "o"))
+print("starts with host: " .. tostring(string.startswith(line, "host")))
+print("ends with true: " .. tostring(string.endswith(line, "true")))
+
+local numbers = {10, 20, 30, 40, 50}
+print("table.sum: " .. table.sum(numbers))
+local mm = table.minmax(numbers)
+print("table.minmax: " .. mm[1] .. " .. " .. mm[2])
+print("table.find 30: " .. tostring(table.find(numbers, 30)))
+
+print("math.lerp(0, 100, 0.25) = " .. math.lerp(0, 100, 0.25))
+print("math.dist(0, 0, 3, 4)   = " .. math.dist(0, 0, 3, 4))
+print("math.sign(-42)          = " .. math.sign(-42))
+print("math.round(3.14159, 2)  = " .. math.round(3.14159, 2))
+print("math.clamp(15, 0, 10)   = " .. math.clamp(15, 0, 10))
+
+print("sleeping 5 ms via os.sleep_ms ...")
+os.sleep_ms(5)
+print("done sleeping")
+
+print("")
+print("=== Demo Complete ===")

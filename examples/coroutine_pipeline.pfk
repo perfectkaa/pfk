@@ -1,0 +1,76 @@
+-- coroutine_pipeline.pfk -- generator pipelines with closures
+print("=== Coroutine Pipeline Demo ===")
+local function rangegen(n)
+  local i = 0
+  return function()
+    if i >= n then
+      return nil
+    end
+    i = i + 1
+    return i
+  end
+end
+local function fibgen()
+  local a, b = 0, 1
+  return function()
+    local r = a
+    local t = a + b
+    a = b
+    b = t
+    return r
+  end
+end
+local function iterate(gen, limit)
+  local count = 0
+  local sum = 0
+  local first = {}
+  local done = false
+  while not done do
+    local v = gen()
+    if v == nil then
+      done = true
+    elseif count < limit then
+      table.insert(first, v)
+      sum = sum + v
+      count = count + 1
+    else
+      done = true
+    end
+  end
+  return first, count, sum
+end
+local evens = {}
+local function evenfilter(gen)
+  return function()
+    local v = gen()
+    while v ~= nil and v % 2 ~= 0 do
+      v = gen()
+    end
+    return v
+  end
+end
+local evens_gen = evenfilter(rangegen(40))
+local evens_list, evens_n, evens_sum = iterate(evens_gen, 10)
+print("first 10 evens:", table.concat(evens_list, ", "))
+print("sum evens:", evens_sum)
+local fibs = {}
+local fibg = fibgen()
+for i = 1, 10 do
+  table.insert(fibs, fibg())
+end
+print("first 10 fibs:", table.concat(fibs, ", "))
+print("table.sum fibs:", table.sum(fibs))
+print("find 13 in fibs:", table.find(fibs, 13))
+local squares = {}
+local sg = rangegen(10)
+while true do
+  local v = sg()
+  if v == nil then
+    break
+  end
+  table.insert(squares, v * v)
+end
+print("squares:", table.concat(squares, ", "))
+print("sum squares:", table.sum(squares))
+print("find 49:", table.find(squares, 49))
+print("OK")

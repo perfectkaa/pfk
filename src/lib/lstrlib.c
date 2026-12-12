@@ -420,6 +420,72 @@ static int s_endswith(lua_State *L){
   setbvalue(stack(L),ok); top(L)=1; return 1;
 }
 
+/* string.split(s, sep) -> array of substrings; empty sep splits per byte */
+static int s_split(lua_State *L){
+  TValue sv=stack(L)[0], dv=stack(L)[1]; int n0=top(L); top(L)=0;
+  if(n0<1||sv.tag!=LUA_TSTRING){setnilvalue(stack(L));top(L)=1;return 1;}
+  const char *s=sv.u.s->data; size_t slen=sv.u.s->len;
+  const char *sep=""; size_t seplen=0;
+  if(n0>=2&&dv.tag==LUA_TSTRING){sep=dv.u.s->data;seplen=dv.u.s->len;}
+  T_Table *out=(T_Table*)calloc(1,sizeof(T_Table));
+  out->array=(TValue*)calloc(1,sizeof(TValue)); setnilvalue(&out->array[0]);
+  out->hash=(T_Node*)calloc(8,sizeof(T_Node)); out->nhsize=8;
+  int n=0;
+  if(seplen==0){
+    for(size_t i=0;i<slen;i++){
+      if(n>=out->nasize){int ns=out->nasize?out->nasize*2:4;out->array=(TValue*)realloc(out->array,sizeof(TValue)*ns);for(int k=out->nasize;k<ns;k++)setnilvalue(&out->array[k]);out->nasize=ns;}
+      setstrvalue(&out->array[n++],intern_string(L,s+i,1));
+    }
+  } else {
+    size_t last=0;
+    for(;;){
+      size_t pos=slen+1;
+      if(seplen<=slen) for(size_t j=last;j+seplen<=slen;j++) if(memcmp(s+j,sep,seplen)==0){pos=j;break;}
+      if(n>=out->nasize){int ns=out->nasize?out->nasize*2:4;out->array=(TValue*)realloc(out->array,sizeof(TValue)*ns);for(int k=out->nasize;k<ns;k++)setnilvalue(&out->array[k]);out->nasize=ns;}
+      setstrvalue(&out->array[n++],intern_string(L,s+last,pos-last));
+      if(pos==slen+1) break;
+      last=pos+seplen;
+    }
+  }
+  settabvalue(stack(L),out); top(L)=1; return 1;
+}
+static int s_join(lua_State *L){
+  TValue tv=stack(L)[0], dv=stack(L)[1]; int n0=top(L); top(L)=0;
+  if(n0<1||tv.tag!=LUA_TTABLE){setstrvalue(stack(L),intern_string(L,"",0));top(L)=1;return 1;}
+  const char *sep=""; size_t seplen=0;
+  if(n0>=2&&dv.tag==LUA_TSTRING){sep=dv.u.s->data;seplen=dv.u.s->len;}
+  T_Table *tb=tv.u.tab; size_t cap=64,total=0; char *b=(char*)malloc(cap); int need=0;
+  for(int i=0;i<tb->nasize;i++){
+    if(isnil(&tb->array[i])) continue;
+    if(need){ while(total+seplen+1>cap){cap*=2;b=(char*)realloc(b,cap);} memcpy(b+total,sep,seplen); total+=seplen; }
+    need=1;
+    if(tb->array[i].tag==LUA_TSTRING){
+      const char *sp=tb->array[i].u.s->data; size_t nn=tb->array[i].u.s->len;
+      while(total+nn+1>cap){cap*=2;b=(char*)realloc(b,cap);} memcpy(b+total,sp,nn); total+=nn;
+    } else if(tb->array[i].tag==LUA_TNUMBER){
+      double d=tb->array[i].u.n; char tmp[40];
+      int l=(d==(double)(long long)d&&d>-1e15&&d<1e15)?snprintf(tmp,sizeof(tmp),"%lld",(long long)d):snprintf(tmp,sizeof(tmp),"%.14g",d);
+      while(total+(size_t)l+1>cap){cap*=2;b=(char*)realloc(b,cap);} memcpy(b+total,tmp,l); total+=(size_t)l;
+    }
+  }
+  T_String *res=intern_string(L,b,(unsigned int)total); free(b); setstrvalue(stack(L),res); top(L)=1; return 1;
+}
+static int s_contains(lua_State *L){
+  TValue a=stack(L)[0], b=stack(L)[1]; int n0=top(L); top(L)=0; int ok=0;
+  if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING&&b.u.s->len<=a.u.s->len){
+    size_t sn=a.u.s->len, dn=b.u.s->len; const char *s=a.u.s->data, *d=b.u.s->data;
+    if(dn==0) ok=1; else for(size_t i=0;i+dn<=sn;i++) if(memcmp(s+i,d,dn)==0){ok=1;break;}
+  }
+  setbvalue(stack(L),ok); top(L)=1; return 1;
+}
+static int s_count(lua_State *L){
+  TValue a=stack(L)[0], b=stack(L)[1]; int n0=top(L); top(L)=0; lua_Number c=0;
+  if(n0>=2&&a.tag==LUA_TSTRING&&b.tag==LUA_TSTRING){
+    size_t sn=a.u.s->len, dn=b.u.s->len; const char *s=a.u.s->data, *d=b.u.s->data;
+    if(dn>0&&dn<=sn){ size_t i=0; while(i+dn<=sn){ if(memcmp(s+i,d,dn)==0){c+=1.0;i+=dn;} else i++; } }
+  }
+  setnvalue(stack(L),c); top(L)=1; return 1;
+}
 /* ---------- crypto/encoding helpers ---------- */
 
 static const char B64T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1762,6 +1828,10 @@ void luaopen_string(lua_State *L) {
   set_cfunc_in_table(L, lib, "trim", s_trim);
   set_cfunc_in_table(L, lib, "startswith", s_startswith);
   set_cfunc_in_table(L, lib, "endswith", s_endswith);
+  set_cfunc_in_table(L, lib, "split", s_split);
+  set_cfunc_in_table(L, lib, "join", s_join);
+  set_cfunc_in_table(L, lib, "contains", s_contains);
+  set_cfunc_in_table(L, lib, "count", s_count);
   set_cfunc_in_table(L, lib, "dump", s_dump);
   set_cfunc_in_table(L, lib, "undump", s_undump);
   set_cfunc_in_table(L, lib, "base64", s_base64_fn);

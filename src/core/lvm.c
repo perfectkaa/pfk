@@ -915,11 +915,23 @@ static int pfk_exec_body(lua_State *L, T_Closure *cl, int base, int nargs) {
       case OP_CONCAT: {
         TValue *l = &L->thread.stack[reg_base + b];
         TValue *r = &L->thread.stack[reg_base + c];
-        char buf[1024];
-        int pos = concat_piece(l, buf, 1020);
-        pos += concat_piece(r, buf + pos, 1020 - pos);
-        buf[pos] = 0;
-        setstrvalue(dst, intern_string(L, buf, (unsigned int)pos));
+        if (l->tag == LUA_TSTRING && r->tag == LUA_TSTRING) {
+          size_t ll = l->u.s->len, rl = r->u.s->len;
+          char *buf = (char *)malloc(ll + rl + 1);
+          if (buf) {
+            memcpy(buf, l->u.s->data, ll);
+            memcpy(buf + ll, r->u.s->data, rl);
+            buf[ll + rl] = 0;
+            setstrvalue(dst, intern_string(L, buf, (unsigned int)(ll + rl)));
+            free(buf);
+          } else setstrvalue(dst, l->u.s);
+        } else {
+          char buf[1024];
+          int pos = concat_piece(l, buf, 1020);
+          pos += concat_piece(r, buf + pos, 1020 - pos);
+          buf[pos] = 0;
+          setstrvalue(dst, intern_string(L, buf, (unsigned int)pos));
+        }
         break;
       }
 

@@ -1,0 +1,72 @@
+-- cli_todo_app.pfk -- persistent todo list demo
+local DB = ".scratch/todos.txt"
+local todos = {}
+
+local function load()
+  local f = io.open(DB, "r")
+  if not f then
+    return
+  end
+  while true do
+    local line = io.read(f, "l")
+    if not line then
+      break
+    end
+    line = string.trim(line)
+    if #line > 0 then
+      local p = string.split(line, "|")
+      if #p >= 2 then
+        table.insert(todos, { done = p[1] == "1", text = p[2] })
+      end
+    end
+  end
+  io.close(f)
+end
+
+local function save()
+  local f = io.open(DB, "w")
+  if not f then
+    return
+  end
+  for i = 1, #todos do
+    local t = todos[i]
+    io.write(f, (t.done and "1" or "0") .. "|" .. t.text .. "\n")
+  end
+  io.close(f)
+end
+
+local function show()
+  print("TODO (" .. #todos .. "):")
+  for i = 1, #todos do
+    local t = todos[i]
+    print(i .. ". [" .. (t.done and "x" or " ") .. "] " .. t.text)
+  end
+end
+
+load()
+
+local cmd = (arg and arg[1]) or "list"
+if cmd == "add" then
+  local text = (arg and arg[2]) or "untitled"
+  table.insert(todos, { done = false, text = text })
+  save()
+  print("added:", text)
+elseif cmd == "done" then
+  local idx = tonumber((arg and arg[2]) or "")
+  if idx and todos[idx] then
+    todos[idx].done = true
+    save()
+    print("done:", todos[idx].text)
+  end
+elseif cmd == "clear" then
+  table.clear(todos)
+  save()
+  print("cleared")
+else
+  show()
+end
+
+print("total:", #todos)
+print("sum builtin:", table.sum({1, 2, 3}))
+print("find builtin:", table.find({10, 20, 30}, 20))
+print("OK")

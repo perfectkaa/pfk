@@ -1,0 +1,134 @@
+-- data_pipeline.pfk
+-- Long functional example: CSV parsing, aggregation via table.sum/minmax,
+-- sorted copy, per-name report, and the newer math/string builtins.
+
+print("=== Data Pipeline Demo ===")
+
+local function trim(s)
+    if s == nil then return "" end
+    local a = 1
+    local b = string.len(s)
+    while a <= b do
+        local c = string.sub(s, a, a)
+        if c == " " or c == "\t" or c == "\r" or c == "\n" then a = a + 1 else break end
+    end
+    while b >= a do
+        local c = string.sub(s, b, b)
+        if c == " " or c == "\t" or c == "\r" or c == "\n" then b = b - 1 else break end
+    end
+    if a > b then return "" end
+    return string.sub(s, a, b)
+end
+
+local function count_array(t)
+    local n = 0
+    for _, _ in ipairs(t) do n = n + 1 end
+    return n
+end
+
+local csv = {}
+table.insert(csv, "alice,87,red")
+table.insert(csv, "bob,64,blue")
+table.insert(csv, "carol,92,red")
+table.insert(csv, "dave,71,green")
+table.insert(csv, "erin,58,blue")
+table.insert(csv, "frank,99,green")
+table.insert(csv, "grace,73,red")
+table.insert(csv, "heidi,66,blue")
+table.insert(csv, "ivan,84,green")
+table.insert(csv, "judy,90,red")
+
+local records = {}
+local scores = {}
+local names = {}
+
+for _, line in ipairs(csv) do
+    local parts = string.split(line, ",")
+    local name = trim(parts[1])
+    local score = tonumber(trim(parts[2]))
+    local team = trim(parts[3])
+    table.insert(records, {name=name, score=score, team=team})
+    table.insert(scores, score)
+    table.insert(names, name)
+end
+
+print("")
+print("Parsed " .. count_array(records) .. " records:")
+for _, rec in ipairs(records) do
+    print("  " .. rec.name .. " score=" .. rec.score .. " team=" .. rec.team)
+end
+
+local n = count_array(scores)
+local total = table.sum(scores)
+local average = total / n
+local lo, hi = table.minmax(scores)
+
+print("")
+print("count = " .. n)
+print("sum = " .. total)
+print("average = " .. math.round(average, 2))
+print("min = " .. lo .. " max = " .. hi .. " range = " .. (hi - lo))
+print("position of 92 = " .. tostring(table.find(scores, 92)))
+
+local best_i = 1
+local worst_i = 1
+for i, rec in ipairs(records) do
+    if rec.score > records[best_i].score then best_i = i end
+    if rec.score < records[worst_i].score then worst_i = i end
+end
+print("top = " .. records[best_i].name .. " (" .. records[best_i].score .. ")")
+print("low = " .. records[worst_i].name .. " (" .. records[worst_i].score .. ")")
+
+local used = {}
+for i = 1, n do table.insert(used, false) end
+local sorted = {}
+for pass = 1, n do
+    local pick = 0
+    for i = 1, n do
+        if not used[i] then
+            if pick == 0 or scores[i] < scores[pick] then pick = i end
+        end
+    end
+    used[pick] = true
+    table.insert(sorted, scores[pick])
+end
+
+print("")
+print("sorted = " .. string.join(sorted, ", "))
+print("median = " .. math.round(math.lerp(sorted[5], sorted[6], 0.5), 2))
+
+local teams = {}
+local team_counts = {}
+
+local function team_index(team)
+    for i, t in ipairs(teams) do
+        if t == team then return i end
+    end
+    return 0
+end
+
+for _, rec in ipairs(records) do
+    local idx = team_index(rec.team)
+    if idx == 0 then
+        table.insert(teams, rec.team)
+        table.insert(team_counts, 1)
+    else
+        team_counts[idx] = team_counts[idx] + 1
+    end
+end
+
+print("")
+print("per-team counts:")
+for i, t in ipairs(teams) do
+    print("  " .. t .. ": " .. team_counts[i])
+end
+
+print("")
+print("math: lerp=" .. math.lerp(lo, hi, 0.5) .. " clamp=" .. math.clamp(average, lo, hi) .. " dist=" .. math.dist(0, 0, 3, 4) .. " sign=" .. math.sign(average - hi) .. " round=" .. math.round(math.pi, 4))
+print("strings: names=" .. string.join(names, "; ") .. " contains_ali=" .. tostring(string.contains(string.join(names, ","), "ali")) .. " count_a=" .. string.count("banana", "a") .. " start=" .. tostring(string.startswith("heidi", "hei")) .. " end=" .. tostring(string.endswith("judy", "udy")))
+
+print("sleeping 5 ms ...")
+os.sleep_ms(5)
+print("done sleeping")
+print("")
+print("=== Demo Complete ===")
